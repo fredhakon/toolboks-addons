@@ -42,7 +42,7 @@ impl Mirror {
 
     /// Creates `<dir>/excl` for a gate, else the first free `<dir>/<n>`, n in 1..=slots (mkdir is the lock, as
     /// in slots.sh), with `pid` (MSYS pid) and `winpid`. Returns None when every name is taken.
-    pub fn grant(
+    fn grant(
         &mut self,
         t: Ticket,
         gate: bool,
@@ -69,7 +69,7 @@ impl Mirror {
         None
     }
 
-    pub fn release(&mut self, t: Ticket) {
+    fn release(&mut self, t: Ticket) {
         if let Some(d) = self.owned.remove(&t) {
             let _ = fs::remove_dir_all(d);
         }

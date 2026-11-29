@@ -500,6 +500,102 @@ fn read_events(log: &Path) -> Vec<Event> {
     events
 }
 
+/// What one poll read of a lane: its port, mysqld, lock holder and last use.
+type Seen = (Port, Option<Mysqld>, Option<Holder>, Option<u64>);
+
+/// One lane as the pages show it; also records the mysqld sample in `slot`.
+fn lane_view(
+    i: usize,
+    setup: &Setup,
+    (port, server, mut holder, used): Seen,
+    slot: &mut Slot,
+    demand: &Demand,
+    now: Secs,
+) -> Lane {
+    let (mysql_port, redis_port) = setup.ports[i];
+    if port == Port::Lane {
+        slot.failed = None;
+    }
+    let mysqld = server.map(|m| {
+        let cores = slot
+            .sample
+            .filter(|&(pid, _, at)| pid == m.pid && now > at)
+            .map(|(_, cpu, at)| ((m.cpu_secs - cpu) / (now - at)).max(0.0) as f32);
+        slot.sample = Some((m.pid, m.cpu_secs, now));
+        if let Some(c) = cores {
+            slot.history.push_back((now, c));
+        }
+        Server {
+            pid: m.pid,
+            cores,
+            ram_mb: m.ram_bytes as f32 / (1024.0 * 1024.0),
+            up_secs: m.up_secs,
+        }
+    });
+    while slot
+        .history
+        .front()
+        .is_some_and(|&(t, _)| now - t > HISTORY_SECS)
+    {
+        slot.history.pop_front();
+    }
+    if let Some(h) = &mut holder {
+        let reported = demand
+            .running
+            .iter()
+            .find(|r| r.2.as_deref() == Some(NAMES[i]));
+        h.ticket = h.ticket.or(reported.map(|r| r.0));
+        h.requester = demand
+            .running
+            .iter()
+            .find(|r| Some(r.0) == h.ticket)
+            .map(|r| r.1.clone());
+    }
+    let status = match (&slot.starting, port, &holder) {
+        (Some(_), _, _) => Status::Starting,
+        (None, Port::Other, _) => Status::WrongServer,
+        (None, Port::Lane, Some(_)) => Status::Held,
+        (None, Port::Lane, None) => Status::Idle,
+        // A run that holds a closed lane and has no command yet is starting it.
+        (None, Port::Closed, Some(h)) if h.cmd.is_empty() => Status::Starting,
+        (None, Port::Closed, Some(_)) => Status::Held,
+        (None, Port::Closed, None) if slot.failed.is_some() => Status::Failed,
+        (None, Port::Closed, None) => Status::Down,
+    };
+    let script = setup.scripts.get(i);
+    Lane {
+        name: NAMES[i],
+        mysql_port,
+        redis_port,
+        status,
+        mysqld,
+        cpu_history: slot.history.iter().map(|&(_, c)| c).collect(),
+        used_unix: used,
+        stops_in_secs: used
+            .filter(|_| status == Status::Idle)
+            .map(|u| (u + setup.idle_min * 60).saturating_sub(unix_now())),
+        starting_secs: slot.starting.as_ref().map(|(t, _)| t.elapsed().as_secs()),
+        started_for: slot.starting.as_ref().and_then(|(_, f)| f.clone()),
+        usual_start_secs: (!slot.start_secs.is_empty())
+            .then(|| slot.start_secs.iter().sum::<u64>() / slot.start_secs.len() as u64),
+        failure: slot.failed.as_ref().map(|(_, m)| m.clone()),
+        log: script.map(|s| windows_path(s).with_file_name("mysqld-lane.log")),
+        can_start: script.is_some()
+            && matches!(status, Status::Down | Status::Failed)
+            && holder.is_none(),
+        stop_refused: if holder.is_some() {
+            Some("A job holds this lane")
+        } else if status != Status::Idle {
+            Some("The lane is not up")
+        } else if !setup.mysqladmin {
+            Some("TEAM_RDB_MYSQLADMIN is not set")
+        } else {
+            None
+        },
+        holder,
+    }
+}
+
 pub struct Lanes {
     host: Arc<dyn Host>,
     inner: Mutex<Inner>,
@@ -589,92 +685,11 @@ impl Lanes {
 
         let mut g = self.lock();
         let inner = &mut *g;
-        let mut lanes = Vec::new();
-        for (i, (port, server, mut holder, used)) in seen.into_iter().enumerate() {
-            let slot = &mut inner.slots[i];
-            let (mysql_port, redis_port) = setup.ports[i];
-            if port == Port::Lane {
-                slot.failed = None;
-            }
-            let mysqld = server.map(|m| {
-                let cores = slot
-                    .sample
-                    .filter(|&(pid, _, at)| pid == m.pid && now > at)
-                    .map(|(_, cpu, at)| ((m.cpu_secs - cpu) / (now - at)).max(0.0) as f32);
-                slot.sample = Some((m.pid, m.cpu_secs, now));
-                if let Some(c) = cores {
-                    slot.history.push_back((now, c));
-                }
-                Server {
-                    pid: m.pid,
-                    cores,
-                    ram_mb: m.ram_bytes as f32 / (1024.0 * 1024.0),
-                    up_secs: m.up_secs,
-                }
-            });
-            while slot
-                .history
-                .front()
-                .is_some_and(|&(t, _)| now - t > HISTORY_SECS)
-            {
-                slot.history.pop_front();
-            }
-            if let Some(h) = &mut holder {
-                let reported = demand
-                    .running
-                    .iter()
-                    .find(|r| r.2.as_deref() == Some(NAMES[i]));
-                h.ticket = h.ticket.or(reported.map(|r| r.0));
-                h.requester = demand
-                    .running
-                    .iter()
-                    .find(|r| Some(r.0) == h.ticket)
-                    .map(|r| r.1.clone());
-            }
-            let status = match (&slot.starting, port, &holder) {
-                (Some(_), _, _) => Status::Starting,
-                (None, Port::Other, _) => Status::WrongServer,
-                (None, Port::Lane, Some(_)) => Status::Held,
-                (None, Port::Lane, None) => Status::Idle,
-                // A run that holds a closed lane and has no command yet is starting it.
-                (None, Port::Closed, Some(h)) if h.cmd.is_empty() => Status::Starting,
-                (None, Port::Closed, Some(_)) => Status::Held,
-                (None, Port::Closed, None) if slot.failed.is_some() => Status::Failed,
-                (None, Port::Closed, None) => Status::Down,
-            };
-            let script = setup.scripts.get(i);
-            lanes.push(Lane {
-                name: NAMES[i],
-                mysql_port,
-                redis_port,
-                status,
-                mysqld,
-                cpu_history: slot.history.iter().map(|&(_, c)| c).collect(),
-                used_unix: used,
-                stops_in_secs: used
-                    .filter(|_| status == Status::Idle)
-                    .map(|u| (u + setup.idle_min * 60).saturating_sub(unix_now())),
-                starting_secs: slot.starting.as_ref().map(|(t, _)| t.elapsed().as_secs()),
-                started_for: slot.starting.as_ref().and_then(|(_, f)| f.clone()),
-                usual_start_secs: (!slot.start_secs.is_empty())
-                    .then(|| slot.start_secs.iter().sum::<u64>() / slot.start_secs.len() as u64),
-                failure: slot.failed.as_ref().map(|(_, m)| m.clone()),
-                log: script.map(|s| windows_path(s).with_file_name("mysqld-lane.log")),
-                can_start: script.is_some()
-                    && matches!(status, Status::Down | Status::Failed)
-                    && holder.is_none(),
-                stop_refused: if holder.is_some() {
-                    Some("A job holds this lane")
-                } else if status != Status::Idle {
-                    Some("The lane is not up")
-                } else if !setup.mysqladmin {
-                    Some("TEAM_RDB_MYSQLADMIN is not set")
-                } else {
-                    None
-                },
-                holder,
-            });
-        }
+        let lanes = seen
+            .into_iter()
+            .enumerate()
+            .map(|(i, seen)| lane_view(i, &setup, seen, &mut inner.slots[i], demand, now))
+            .collect();
         inner
             .prewarmed
             .retain(|t| demand.queued.iter().any(|q| q.0 == *t));
@@ -755,11 +770,16 @@ impl Lanes {
     fn run_start(&self, i: usize, began: Instant, now: Secs) {
         let result = self.setup().and_then(|(gate, setup)| {
             let port = setup.ports.get(i).ok_or("the lane is gone")?.0;
-            if self.host.probe(port, &setup.version) == Port::Other {
-                return Err(format!(
-                    "port {port} answers, but not as MySQL {}",
-                    setup.version
-                ));
+            match self.host.probe(port, &setup.version) {
+                Port::Closed => {}
+                // Up since the last poll: nothing to start.
+                Port::Lane => return Ok(LOCK_BUSY),
+                Port::Other => {
+                    return Err(format!(
+                        "port {port} answers, but not as MySQL {}",
+                        setup.version
+                    ))
+                }
             }
             let log = setup.scripts.get(i).map(|s| {
                 let log = windows_path(s).with_file_name("mysqld-lane.log");
@@ -1173,6 +1193,32 @@ TEAM_RDB_IDLE_MIN=20 # minutes
         fake.ports.lock().unwrap().insert(13308, Port::Lane);
         s.lanes.stop(0).unwrap();
         assert_eq!(settle(&s, &fake, 1), ["stop-idle idle=true"]);
+    }
+
+    #[test]
+    fn e10_start_refuses_a_foreign_server_a_running_lane_and_a_lane_without_script() {
+        let (s, fake) = setup("start");
+        assert!(s
+            .lanes
+            .start(2, 0.0)
+            .unwrap_err()
+            .contains("no start script"));
+        fake.ports.lock().unwrap().insert(13308, Port::Lane);
+        s.lanes.start(0, 0.0).unwrap();
+        assert!(settle(&s, &fake, 0).is_empty());
+        fake.ports.lock().unwrap().insert(13309, Port::Other);
+        s.lanes.start(1, 0.0).unwrap();
+        assert_eq!(settle(&s, &fake, 1), ["toast Lane B did not start"]);
+        // Without mysqladmin the script cannot stop a lane.
+        let text = SETUP.replace("TEAM_RDB_MYSQLADMIN", "#");
+        std::fs::write(fake.gate.join("team-setup.env"), text).unwrap();
+        assert!(s.lanes.stop(0).unwrap_err().contains("TEAM_RDB_MYSQLADMIN"));
+        s.lanes.tick(&s, 100.0);
+        assert!(s.lanes.snapshot().lanes.is_empty(), "no job, no page");
+        s.lanes.viewed(100.0);
+        s.lanes.tick(&s, 100.0);
+        let lane = s.lanes.snapshot().lanes[0].clone();
+        assert_eq!(lane.stop_refused, Some("TEAM_RDB_MYSQLADMIN is not set"));
     }
 
     #[test]

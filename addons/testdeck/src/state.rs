@@ -1398,6 +1398,13 @@ mod tests {
         let s = state_from(Deps::fake());
         let dir = s.lock_mirror().dir().to_path_buf();
         std::fs::create_dir(dir.join("excl")).unwrap();
+        // A broker that starts while the dir is there counts it before its first tick.
+        let config = s.lock().config.clone();
+        let started = AppState::new(config, None, Deps::fake());
+        assert_eq!(
+            started.lock().foreign_busy,
+            crate::mirror::FOREIGN_EXCL_WEIGHT
+        );
         s.tick();
         assert_eq!(s.lock().foreign_busy, crate::mirror::FOREIGN_EXCL_WEIGHT);
         assert!(matches!(

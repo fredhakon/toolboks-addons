@@ -105,7 +105,7 @@ pub struct Health {
     pub plan: Vec<String>,
 }
 
-/// Checks everything the AI setup page shows. Blocking (it runs bash for the fallback check): call it off the UI thread.
+/// Checks everything the AI setup section shows. Blocking (it runs bash for the fallback check): call it off the UI thread.
 pub fn check(dirs: &Dirs, port: u16) -> Health {
     let mut h = Health::default();
     let mut row = |label: &str, level, reason: String| {

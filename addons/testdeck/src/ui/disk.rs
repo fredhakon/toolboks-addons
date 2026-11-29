@@ -1,4 +1,4 @@
-//! Disk page: the folders jest and `jt.sh` leave behind (see `folders.rs`), their sizes, and a Clean up button that
+//! Disk, the lower part of the Cleanup page: the folders jest and `jt.sh` leave behind (see `folders.rs`), their sizes, and a Clean up button that
 //! asks Confirm / Cancel first. Measuring and deleting run off the UI thread; nothing is deleted without a click
 //! (the optional automatic cleanup is a config flag, off by default).
 use super::{fmt_dur, theme};

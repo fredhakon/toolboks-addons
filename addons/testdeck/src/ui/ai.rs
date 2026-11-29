@@ -1,4 +1,4 @@
-//! AI setup page (PROMPT.md, Phase 3 item 3): health of the gate scripts and the Claude hook, install/repair with
+//! AI setup, the upper part of the Settings page (PROMPT.md, Phase 3 item 3): health of the gate scripts and the Claude hook, install/repair with
 //! backups, rollback of the last install, and the copy-ready instruction text for agents.
 use crate::integration::{self, Dirs, Health, Level};
 use crate::state::Shared;

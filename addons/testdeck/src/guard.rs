@@ -437,6 +437,14 @@ mod tests {
     }
 
     #[test]
+    fn a_ram_stop_is_written_to_the_guard_log() {
+        let (_, s) = setup(1, &[(10, Kind::Jest, true, 0.0)]);
+        tick(&s, 100.0);
+        let c = s.lock();
+        assert!(c.guard_log[0].1.contains("requeued"), "{:?}", c.guard_log);
+    }
+
+    #[test]
     fn at_most_one_stop_per_minute() {
         let (ctl, s) = setup(
             1,

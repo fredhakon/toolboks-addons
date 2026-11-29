@@ -472,13 +472,19 @@ mod tests {
         page: usize,
         width: f32,
     ) -> (String, Duration) {
-        fn texts(shape: &egui::Shape, out: &mut String) {
+        fn texts(shape: &egui::Shape, width: f32, out: &mut String) {
             match shape {
                 egui::Shape::Text(t) => {
+                    let right = t.pos.x + t.galley.rect.right();
+                    assert!(
+                        right <= width + 1.0,
+                        "{:?} runs past {width}: {right}",
+                        t.galley.text()
+                    );
                     out.push_str(t.galley.text());
                     out.push('\n');
                 }
-                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, width, out)),
                 _ => {}
             }
         }
@@ -500,7 +506,7 @@ mod tests {
         let output = last.unwrap();
         let mut all = String::new();
         for clipped in &output.shapes {
-            texts(&clipped.shape, &mut all);
+            texts(&clipped.shape, width, &mut all);
         }
         let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         (all, delay)

@@ -342,33 +342,41 @@ fn running(
             theme::bar(ui, frac, theme::kind_color(kind), 6.0);
         },
         &figures,
-        |ui| {
-            if asking {
-                let yes = ui.button(RichText::new("Kill").color(RED));
-                if theme::clicked(ui, &yes, ("kill-yes", r.ticket)) {
-                    shared.kill(r.ticket);
-                    pending = None;
-                }
-                let keep = ui.button("Keep");
-                if theme::clicked(ui, &keep, ("keep", r.ticket)) {
-                    pending = None;
-                }
-            } else {
-                let b = ui
-                    .button("Kill")
-                    .on_hover_text(format!("Ends every process of job {}", r.ticket));
-                if theme::clicked(ui, &b, ("kill", r.ticket)) {
-                    // A stalled job gets a one-click kill: the guard already asked by toast.
-                    if r.stalled {
-                        shared.kill(r.ticket);
-                    } else {
-                        pending = Some(r.ticket);
-                    }
-                }
-            }
-        },
+        |ui| kill_buttons(ui, r, asking, &mut pending, shared),
     );
     st.kill_pending = pending;
+}
+
+/// Kill, which asks once more unless the job is stalled (the guard already asked by toast).
+fn kill_buttons(
+    ui: &mut Ui,
+    r: &RunRow,
+    asking: bool,
+    pending: &mut Option<crate::scheduler::Ticket>,
+    shared: &Shared,
+) {
+    if asking {
+        let yes = ui.button(RichText::new("Kill").color(RED));
+        if theme::clicked(ui, &yes, ("kill-yes", r.ticket)) {
+            shared.kill(r.ticket);
+            *pending = None;
+        }
+        let keep = ui.button("Keep");
+        if theme::clicked(ui, &keep, ("keep", r.ticket)) {
+            *pending = None;
+        }
+        return;
+    }
+    let b = ui
+        .button("Kill")
+        .on_hover_text(format!("Ends every process of job {}", r.ticket));
+    if theme::clicked(ui, &b, ("kill", r.ticket)) {
+        if r.stalled {
+            shared.kill(r.ticket);
+        } else {
+            *pending = Some(r.ticket);
+        }
+    }
 }
 
 /// The filled part of a job's bar and what it measures: jest suites done of the expected count, else the elapsed time
@@ -500,7 +508,11 @@ pub(crate) fn ram_text(mb: f32) -> String {
     }
 }
 
+/// "wB466 real-db/x failed"; a cache answer has no name.
 fn who(d: &Done) -> String {
+    if d.outcome == Outcome::Cached {
+        return d.outcome.word().into();
+    }
     format!("{} {} {}", d.requester, d.label, d.outcome.word())
 }
 

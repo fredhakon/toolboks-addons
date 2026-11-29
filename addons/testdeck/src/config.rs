@@ -62,7 +62,7 @@ pub struct Config {
     /// The test load preset (index into `LOAD_LEVELS`) the limits match; None = set by hand. Re-applied on start, so a
     /// preset follows the thread count of the PC it runs on.
     pub load_level: Option<u8>,
-    /// The Disk page warns when jest folders use more than this (GB).
+    /// The Cleanup page warns when jest folders use more than this (GB).
     pub disk_limit_gb: f32,
     /// Remove finished `jt-*` run folders older than 24 hours in the background (every 30 minutes).
     /// On by default; a config.toml that saved `false` keeps it.

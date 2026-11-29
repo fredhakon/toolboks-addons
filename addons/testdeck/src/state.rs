@@ -1701,5 +1701,23 @@ mod tests {
         let ended: Vec<_> = c.ribbon.iter().map(|d| d.outcome).collect();
         assert_eq!(ended, [Outcome::Passed, Outcome::Failed]);
         assert_eq!(c.expected_secs(&request), Some(35.0));
+        drop(c);
+        for (reason, outcome) in [
+            (EndReason::Released, Outcome::Ended),
+            (EndReason::Requeued, Outcome::Requeued),
+            (EndReason::Killed, Outcome::Killed),
+            (EndReason::Stale, Outcome::Lost),
+        ] {
+            assert_eq!(Outcome::of(reason, None), outcome);
+        }
+        // Entries older than the ribbon reaches are dropped.
+        s.lock().push_done(Done {
+            start: 0.0,
+            end: 41.0 + RIBBON_SECS,
+            requester: String::new(),
+            label: String::new(),
+            outcome: Outcome::Passed,
+        });
+        assert_eq!(s.lock().ribbon.len(), 1);
     }
 }

@@ -194,6 +194,8 @@ pub async fn wait(State(s): State<Shared>, Json(b): Json<CacheBody>) -> String {
             return h;
         }
         if !claimed(&s, c, &b.key) {
+            // The caller now runs it itself.
+            s.lock().cache_stats.misses += 1;
             return "gone".into();
         }
         if tokio::time::Instant::now() >= deadline {
@@ -269,4 +271,44 @@ pub async fn failed_first(State(s): State<Shared>, Json(b): Json<FirstBody>) -> 
     serde_json::from_str::<Vec<String>>(&json)
         .unwrap_or_default()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{AppState, Deps};
+
+    #[tokio::test]
+    async fn cache_answers_are_counted_and_a_hit_goes_on_the_ribbon() {
+        let dir = std::env::temp_dir().join(format!("td-cache-count-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = AppState::new(
+            Default::default(),
+            Some(dir.join("config.toml")),
+            Deps::fake(),
+        );
+        let body = |code: Option<i32>| {
+            Json(CacheBody {
+                key: format!("count-{}", std::process::id()),
+                win_pid: None,
+                exit_code: code,
+                summary: code.map(|_| "Tests: 1 passed".to_string()),
+            })
+        };
+        let ask = || lookup(State(s.clone()), body(None));
+        assert_eq!(ask().await, "miss");
+        // Abandoned: the run that waited for it has to run itself.
+        let _ = store(State(s.clone()), body(None)).await;
+        assert_eq!(wait(State(s.clone()), body(None)).await, "gone");
+        assert_eq!(ask().await, "miss");
+        let _ = store(State(s.clone()), body(Some(0))).await;
+        assert!(ask().await.starts_with("hit 0 "));
+        let joined = wait(State(s.clone()), body(None)).await;
+        assert!(joined.starts_with("hit 0 "));
+        let c = s.lock();
+        let n = c.cache_stats;
+        assert_eq!((n.hits, n.joined, n.misses), (1, 1, 3));
+        assert_eq!(c.ribbon.len(), 2);
+        assert!(c.ribbon.iter().all(|d| d.outcome == Outcome::Cached));
+    }
 }

@@ -159,7 +159,7 @@ impl History {
     }
 
     /// Every distinct cwd with its latest requester, and every distinct command that names a `cacheDirectory`: where
-    /// the Disk page looks for jest caches.
+    /// the Cleanup page looks for jest caches.
     pub fn job_paths(&self) -> Vec<crate::folders::JobPath> {
         let c = self.conn();
         let run = || -> rusqlite::Result<Vec<crate::folders::JobPath>> {

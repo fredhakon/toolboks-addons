@@ -1,6 +1,6 @@
 //! The machine rail of the Overview: one square per core, the RAM split, the DB lanes strip, and what the cache and the
 //! guard did.
-use super::overview::{gb, ram_text};
+use super::overview::ram_text;
 use super::{clock, theme, Snapshot};
 use crate::history::kind_str;
 use crate::lanes::{Lane, Status};

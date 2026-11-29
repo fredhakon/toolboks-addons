@@ -1,17 +1,12 @@
-//! Real `LoadSource` on `sysinfo`: CPU rolling 10 s average, free/total RAM, and CPU/RAM per running ticket's
-//! process tree. The broker's tick calls `refresh` once a second.
-use crate::scheduler::{Secs, Ticket};
-use crate::state::{JobLoad, Load, LoadPoint, LoadSource};
-use crate::winproc::tree;
+//! Real `LoadSource` on `sysinfo`: CPU rolling 10 s average and free/total RAM of the machine. The broker's tick
+//! calls `refresh` once a second. Per-job figures come from the job objects (`winproc.rs`).
+use crate::scheduler::Secs;
+use crate::state::{Load, LoadPoint, LoadSource};
 use std::collections::VecDeque;
-use sysinfo::{
-    CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind,
-    System,
-};
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
 const CPU_WINDOW_SECS: Secs = 10.0;
 const GIB: f32 = 1024.0 * 1024.0 * 1024.0;
-const MIB: f32 = 1024.0 * 1024.0;
 
 pub struct SysMon {
     sys: System,
@@ -31,7 +26,7 @@ impl Default for SysMon {
 }
 
 impl LoadSource for SysMon {
-    fn refresh(&mut self, now: Secs, pids: &[(Ticket, u32)], load: &mut Load) {
+    fn refresh(&mut self, now: Secs, load: &mut Load) {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
         let cpu = self.sys.global_cpu_usage();
@@ -51,35 +46,5 @@ impl LoadSource for SysMon {
             cpu,
             ram_free_gb: load.ram_free_gb,
         });
-
-        load.per_ticket.clear();
-        if pids.is_empty() {
-            return; // The process list is the costly part; skip it when nothing runs.
-        }
-        let kind = ProcessRefreshKind::nothing().with_cpu().with_memory();
-        self.sys
-            .refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
-        let procs = self.sys.processes();
-        let pairs: Vec<(u32, u32)> = procs
-            .iter()
-            .filter_map(|(pid, p)| p.parent().map(|pp| (pid.as_u32(), pp.as_u32())))
-            .collect();
-        for &(ticket, root) in pids {
-            let (mut cpu, mut mem) = (0.0f32, 0u64);
-            for pid in tree(root, &pairs) {
-                if let Some(p) = procs.get(&Pid::from_u32(pid)) {
-                    cpu += p.cpu_usage();
-                    mem += p.memory();
-                }
-            }
-            load.per_ticket.insert(
-                ticket,
-                JobLoad {
-                    // sysinfo reports 100 for one fully busy core.
-                    cpu: cpu / 100.0,
-                    ram_mb: mem as f32 / MIB,
-                },
-            );
-        }
     }
 }

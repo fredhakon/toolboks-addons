@@ -28,8 +28,10 @@ pub enum Kind {
 pub struct Folder {
     pub path: PathBuf,
     pub kind: Kind,
-    /// The project (requester cwd) it belongs to, or "%TEMP%".
+    /// The requester (else the cwd) of the job it belongs to, or "%TEMP%".
     pub owner: String,
+    /// That job's cwd.
+    pub cwd: Option<PathBuf>,
     pub size: u64,
     pub files: u64,
     pub newest_unix: u64,
@@ -60,6 +62,8 @@ pub struct Busy {
     pub pids: HashSet<u32>,
     pub cwds: Vec<PathBuf>,
     pub cache_dirs: Vec<PathBuf>,
+    /// The log paths (or globs) the jobs reported; a `jt.sh` log lies in its run folder.
+    pub logs: Vec<PathBuf>,
     /// A jest or gate job is running or queued: it may use a default cache in `%TEMP%` (`jest_<hash>`), which
     /// the job's own cwd does not tell.
     pub jest_any: bool,
@@ -100,6 +104,17 @@ pub fn parse_slot(name: &str) -> Option<(u32, u64)> {
     let rest = name.strip_prefix("jt-")?;
     let (pid, t) = rest.split_once('-')?;
     Some((pid.parse().ok()?, t.parse().ok()?))
+}
+
+/// Whether `log` (a path, or the client's `jt-<pid>-*` glob) lies in the run folder `name`.
+fn log_in(log: &Path, name: &str) -> bool {
+    let name = name.to_lowercase();
+    log.components().any(|c| {
+        let c = c.as_os_str().to_string_lossy().to_lowercase();
+        c == name
+            || c.strip_suffix('*')
+                .is_some_and(|p| p.starts_with("jt-") && name.starts_with(p))
+    })
 }
 
 fn jest_name(name: &str) -> bool {
@@ -173,7 +188,7 @@ impl Sources {
     /// The folders that exist, unmeasured (size 0). Reads directory names only.
     pub fn discover(&self, ctx: &Ctx) -> Vec<Folder> {
         let mut out: Vec<Folder> = Vec::new();
-        let mut add = |path: PathBuf, kind: Kind, owner: &str| {
+        let mut add = |path: PathBuf, kind: Kind, owner: &str, cwd: Option<&Path>| {
             let Ok(md) = std::fs::symlink_metadata(&path) else {
                 return;
             };
@@ -187,6 +202,7 @@ impl Sources {
                 path,
                 kind,
                 owner: owner.to_string(),
+                cwd: cwd.map(Path::to_path_buf),
                 size: 0,
                 files: 0,
                 newest_unix: md.modified().map_or(0, unix),
@@ -198,9 +214,9 @@ impl Sources {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
                 if parse_slot(&name).is_some() {
-                    add(e.path(), Kind::Slot, "jt.sh run");
+                    add(e.path(), Kind::Slot, "jt.sh run", None);
                 } else if jest_name(&name) {
-                    add(e.path(), Kind::Cache, "%TEMP%");
+                    add(e.path(), Kind::Cache, "%TEMP%", None);
                 }
             }
         }
@@ -210,21 +226,44 @@ impl Sources {
             } else {
                 &j.requester
             };
-            let owner = format!("{owner} ({})", j.cwd);
-            for proj in project_dirs(&from_msys(&j.cwd)) {
-                add(proj.join(".jest"), Kind::Cache, &owner);
+            let cwd = from_msys(&j.cwd);
+            for proj in project_dirs(&cwd) {
+                add(proj.join(".jest"), Kind::Cache, owner, Some(&cwd));
                 if let Ok(rd) = std::fs::read_dir(proj.join("node_modules").join(".cache")) {
                     for e in rd.flatten() {
                         if jest_name(&e.file_name().to_string_lossy()) {
-                            add(e.path(), Kind::Cache, &owner);
+                            add(e.path(), Kind::Cache, owner, Some(&cwd));
                         }
                     }
                 }
             }
             if let Some(d) = cache_dir_arg(&j.command).filter(|d| ctx.cache_dirs.contains(d)) {
-                add(d, Kind::Cache, &owner);
+                add(d, Kind::Cache, owner, Some(&from_msys(&j.cwd)));
             }
         }
+        // A cache below another listed cache is in that one's size and goes with it: a second row would count it
+        // twice against the total and the cap. A link is not measured into, so what is listed below it, or is reached
+        // through one inside it, stays.
+        let parents: Vec<PathBuf> = out
+            .iter()
+            .filter(|f| f.kind == Kind::Cache && !f.link)
+            .map(|f| norm(&f.path))
+            .collect();
+        out.retain(|f| {
+            let p = norm(&f.path);
+            // Every folder between the two is a real one.
+            let measured_in = |d: &PathBuf| {
+                p != *d
+                    && p.starts_with(d)
+                    && !f
+                        .path
+                        .ancestors()
+                        .skip(1)
+                        .take_while(|a| norm(a) != *d)
+                        .any(|a| std::fs::symlink_metadata(a).is_ok_and(|m| is_link(&m)))
+            };
+            f.kind != Kind::Cache || !parents.iter().any(measured_in)
+        });
         out
     }
 }
@@ -314,6 +353,9 @@ pub fn guard(f: &Folder, ctx: &Ctx) -> Result<(), &'static str> {
             if ctx.busy.pids.contains(&pid) || (ctx.alive)(pid) {
                 return Err("its process is still running");
             }
+            if ctx.busy.logs.iter().any(|l| log_in(l, &name)) {
+                return Err("a running or queued job writes its log there");
+            }
         }
         Kind::Cache => {
             if explicit {
@@ -366,10 +408,12 @@ pub fn guard(f: &Folder, ctx: &Ctx) -> Result<(), &'static str> {
 }
 
 /// What a cleanup removes without being asked: finished `jt-*` folders older than 24 hours, and every jest cache no
-/// running or queued job uses.
+/// running or queued job uses. A `jt-*` junction, or a folder not measured to the end (its newest file is unknown),
+/// is left alone.
 pub fn auto_safe(f: &Folder, ctx: &Ctx) -> bool {
     guard(f, ctx).is_ok()
         && match f.kind {
+            Kind::Slot if f.link || f.partial => false,
             Kind::Slot => {
                 let t = parse_slot(
                     &f.path
@@ -382,14 +426,6 @@ pub fn auto_safe(f: &Folder, ctx: &Ctx) -> bool {
             }
             Kind::Cache => true,
         }
-}
-
-/// The folders a cleanup deletes: the automatic ones plus those the user ticked (which must still pass `guard`).
-pub fn plan<'a>(folders: &'a [Folder], ticked: &HashSet<PathBuf>, ctx: &Ctx) -> Vec<&'a Folder> {
-    folders
-        .iter()
-        .filter(|f| auto_safe(f, ctx) || (ticked.contains(&f.path) && guard(f, ctx).is_ok()))
-        .collect()
 }
 
 /// Cache folders to delete, oldest first, until the caches fit in `cap` bytes; only ones that pass `guard`.
@@ -466,6 +502,7 @@ pub fn busy_now(s: &AppState) -> Busy {
         b.pids.extend(r.shell_pid);
         b.cwds.push(from_msys(&r.cwd));
         b.cache_dirs.extend(cache_dir_arg(&r.command));
+        b.logs.extend(r.log_glob.as_deref().map(from_msys));
         b.jest_any |= matches!(
             r.kind,
             crate::scheduler::Kind::Jest | crate::scheduler::Kind::Gate
@@ -474,10 +511,15 @@ pub fn busy_now(s: &AppState) -> Busy {
     b
 }
 
-/// Runs `f` with the rules context for `jobs` and what the jobs use right now.
-pub fn with_ctx<R>(s: &AppState, jobs: &[JobPath], f: impl FnOnce(&Sources, &Ctx) -> R) -> R {
+/// Runs `f` with the rules context for `jobs` under the temp folder `temp` and what the jobs use right now.
+pub fn with_ctx<R>(
+    s: &AppState,
+    temp: &Path,
+    jobs: &[JobPath],
+    f: impl FnOnce(&Sources, &Ctx) -> R,
+) -> R {
     let src = Sources {
-        temp: std::env::temp_dir(),
+        temp: temp.to_path_buf(),
         jobs: jobs.to_vec(),
     };
     let alive = |p: u32| s.proc_ctl.is_alive(p);
@@ -486,8 +528,10 @@ pub fn with_ctx<R>(s: &AppState, jobs: &[JobPath], f: impl FnOnce(&Sources, &Ctx
 }
 
 /// Discovers and measures everything (blocking, up to `REFRESH_BUDGET`), biggest first.
-pub fn scan(s: &AppState, jobs: &[JobPath]) -> Vec<Folder> {
-    let mut folders = with_ctx(s, jobs, |src, ctx| src.discover(ctx));
+pub fn scan(s: &AppState, temp: &Path, jobs: &[JobPath]) -> Vec<Folder> {
+    let mut folders = with_ctx(s, temp, jobs, |src, ctx| src.discover(ctx));
+    // Run folders are small and their age decides a delete: they are measured before the caches use the budget.
+    folders.sort_by_key(|f| f.kind != Kind::Slot);
     measure_all(&mut folders, REFRESH_BUDGET);
     folders.sort_by_key(|f| std::cmp::Reverse(f.size));
     folders
@@ -495,14 +539,14 @@ pub fn scan(s: &AppState, jobs: &[JobPath]) -> Vec<Folder> {
 
 /// The automatic cleanup the config asks for: old `jt-*` folders, and the oldest caches until they fit the cap.
 /// Returns what it freed, or None when both are off.
-pub fn auto_clean(s: &AppState, jobs: Vec<JobPath>) -> Option<Outcome> {
+pub fn auto_clean(s: &AppState, temp: &Path, jobs: Vec<JobPath>) -> Option<Outcome> {
     let cfg = s.lock().config.clone();
     if !cfg.disk_auto_clean_jt && !cfg.disk_cache_cap_enabled {
         return None;
     }
-    let folders = scan(s, &jobs);
+    let folders = scan(s, temp, &jobs);
     // The context is taken after the slow scan, so the busy check is as fresh as the delete.
-    Some(with_ctx(s, &jobs, |_, ctx| {
+    let outcome = with_ctx(s, temp, &jobs, |_, ctx| {
         let mut todo: Vec<&Folder> = Vec::new();
         if cfg.disk_auto_clean_jt {
             todo.extend(
@@ -516,12 +560,136 @@ pub fn auto_clean(s: &AppState, jobs: Vec<JobPath>) -> Option<Outcome> {
             todo.extend(cap_victims(&folders, ctx, cap));
         }
         clean(&todo, ctx)
-    }))
+    });
+    if cfg.disk_auto_clean_jt {
+        let runs: Vec<&Folder> = folders
+            .iter()
+            .filter(|f| f.kind == Kind::Slot && outcome.removed.contains(&f.path))
+            .collect();
+        let freed = runs.iter().map(|f| f.size).sum();
+        s.lock().jt_cleaned = Some((crate::winproc::local_minutes(), runs.len(), freed));
+    }
+    Some(outcome)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_auto_clean_removes_only_an_old_unused_run_folder() {
+        let root = tmp("autoclean");
+        let _scratch_root = crate::mirror::Scratch(root.clone());
+        let (temp, outside) = (root.join("temp"), root.join("outside"));
+        file(&outside.join("precious"), 7);
+        let now = unix(SystemTime::now());
+        // Pids no process has; the name's time and the files are two days old unless said otherwise.
+        let old = now - 2 * 86_400;
+        let folder = |name: String, age_secs: u64| {
+            let d = temp.join(name);
+            file(&d.join("jest.log"), 10);
+            let when = SystemTime::now() - Duration::from_secs(age_secs);
+            // The folder's own time counts too; Windows opens a folder only with the backup flag.
+            for p in [d.join("jest.log"), d.clone()] {
+                use std::os::windows::fs::OpenOptionsExt;
+                let mut open = std::fs::File::options();
+                open.write(true).custom_flags(0x0200_0000);
+                open.open(p).unwrap().set_modified(when).unwrap();
+            }
+            d
+        };
+        let finished = folder(format!("jt-4000000001-{old}"), 2 * 86_400);
+        let young = folder(format!("jt-4000000002-{now}"), 0);
+        let written = folder(format!("jt-4000000003-{old}"), 0);
+        let running = folder(format!("jt-4000000004-{old}"), 2 * 86_400);
+        let queued = folder(format!("jt-4000000005-{old}"), 2 * 86_400);
+        let other = folder("jt-not-a-run".into(), 2 * 86_400);
+        let nested = folder(format!("keep/jt-4000000006-{old}"), 2 * 86_400);
+        let junction = temp.join(format!("jt-4000000007-{old}"));
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+
+        let config = crate::config::Config {
+            mirror_dir: root.join("mirror").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        /// Every pid is dead: only the jobs' log paths keep their folders.
+        struct Dead;
+        impl crate::state::ProcCtl for Dead {
+            fn is_alive(&self, _win_pid: u32) -> bool {
+                false
+            }
+        }
+        let deps = crate::state::Deps {
+            proc_ctl: std::sync::Arc::new(Dead),
+            ..crate::state::Deps::fake()
+        };
+        let s = crate::state::AppState::new(config, None, deps);
+        let request = |glob: String| -> crate::scheduler::Request {
+            serde_json::from_value(serde_json::json!({
+                "kind": "jest", "cwd": "", "command": "", "requester": "", "priority": 0,
+                "log_glob": glob
+            }))
+            .unwrap()
+        };
+        // The client's glob for the running job, the exact path for the queued one.
+        s.acquire(request(format!(
+            "{}\\jt-4000000004-*\\jest.log",
+            temp.display()
+        )));
+        s.set_paused(true);
+        s.acquire(request(queued.join("jest.log").display().to_string()));
+        {
+            let c = s.lock();
+            assert_eq!((c.sched.running.len(), c.sched.queue.len()), (1, 1));
+        }
+
+        let out = auto_clean(&s, &temp, Vec::new()).unwrap();
+        assert_eq!(
+            out.removed,
+            std::slice::from_ref(&finished),
+            "{:?}",
+            out.failed
+        );
+        for kept in [
+            &young, &written, &running, &queued, &other, &nested, &junction,
+        ] {
+            assert!(kept.exists(), "{} is gone", kept.display());
+        }
+        assert!(outside.join("precious").exists());
+        assert_eq!(s.lock().jt_cleaned.map(|c| (c.1, c.2)), Some((1, 10)));
+        // Ten days on, age no longer protects them: a junction and a folder not measured to the end still stay.
+        let sources = Sources {
+            temp: temp.clone(),
+            jobs: Vec::new(),
+        };
+        let alive = |_| false;
+        let mut ctx = sources.ctx(Busy::default(), &alive);
+        let mut left = sources.discover(&ctx);
+        measure_all(&mut left, Duration::from_secs(10));
+        ctx.now_unix = now + 10 * 86_400;
+        let link = left.iter().find(|f| f.path == junction).unwrap();
+        assert!(link.link && !auto_safe(link, &ctx));
+        let mut run = left.iter().find(|f| f.path == young).unwrap().clone();
+        assert!(auto_safe(&run, &ctx));
+        run.partial = true;
+        assert!(!auto_safe(&run, &ctx));
+        std::fs::remove_dir(&junction).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The folders a cleanup deletes: the automatic ones plus those the user ticked (which must still pass `guard`).
+    fn plan<'a>(folders: &'a [Folder], ticked: &HashSet<PathBuf>, ctx: &Ctx) -> Vec<&'a Folder> {
+        folders
+            .iter()
+            .filter(|f| auto_safe(f, ctx) || (ticked.contains(&f.path) && guard(f, ctx).is_ok()))
+            .collect()
+    }
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("testdeck-folders-{tag}-{}", std::process::id()));
@@ -585,6 +753,7 @@ mod tests {
     #[test]
     fn measures_and_discovers_temp_and_project_folders() {
         let t = tmp("measure");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         file(&t.join("jest").join("a").join("x.bin"), 100);
         file(&t.join("jest").join("y.bin"), 50);
         file(&t.join("jt-slots").join("1"), 5);
@@ -629,11 +798,13 @@ mod tests {
     #[test]
     fn size_walk_stops_at_the_deadline() {
         let t = tmp("deadline");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         file(&t.join("jest").join("a"), 10);
         let mut f = Folder {
             path: t.join("jest"),
             kind: Kind::Cache,
             owner: String::new(),
+            cwd: None,
             size: 0,
             files: 0,
             newest_unix: 0,
@@ -650,6 +821,7 @@ mod tests {
     #[test]
     fn classifier_keeps_running_jobs_live_pids_and_young_folders() {
         let t = tmp("classify");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         file(&t.join("jt-1-100").join("a"), 1); // dead, old
         file(&t.join("jt-2-100").join("a"), 1); // alive pid
         file(&t.join("jt-3-100").join("a"), 1); // a running job's shell
@@ -686,6 +858,7 @@ mod tests {
     #[test]
     fn cache_of_a_busy_project_or_cache_dir_stays() {
         let t = tmp("busy");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         let proj = t.join("proj");
         file(
             &proj
@@ -748,7 +921,9 @@ mod tests {
     #[test]
     fn paths_outside_the_roots_are_refused() {
         let t = tmp("outside");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         let victim = tmp("outside-victim");
+        let _scratch_victim = crate::mirror::Scratch(victim.clone());
         file(&victim.join("keep.txt"), 5);
         let s = src(&t, "D:\\nowhere\\tests", "jest");
         let alive = |_| false;
@@ -757,6 +932,7 @@ mod tests {
             path,
             kind,
             owner: String::new(),
+            cwd: None,
             size: 5,
             files: 1,
             newest_unix: 0,
@@ -785,6 +961,7 @@ mod tests {
     #[test]
     fn ticked_folders_still_pass_the_guard() {
         let t = tmp("ticked");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         file(&t.join("jt-8-100").join("a"), 1);
         file(&t.join("jest_a").join("a"), 1);
         let s = src(&t, "D:\\nowhere\\tests", "jest");
@@ -802,6 +979,7 @@ mod tests {
     #[test]
     fn size_cap_removes_the_oldest_caches_first() {
         let t = tmp("cap");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         for n in ["jest_old", "jest_mid", "jest_new"] {
             file(&t.join(n).join("a"), 100);
         }
@@ -836,8 +1014,57 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_inside_a_listed_cache_is_counted_once() {
+        let t = tmp("nested");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
+        let child = t.join("jest_cache").join("child");
+        file(&t.join("jest_cache").join("a"), 100);
+        file(&child.join("b"), 50);
+        let command = format!("jest --cacheDirectory=\"{}\"", child.display());
+        let s = src(&t, "D:\\nowhere\\tests", &command);
+        let alive = |_| false;
+        let (f, ctx) = scanned(&s, Busy::default(), &alive, 0);
+        assert_eq!(f.iter().map(|f| f.size).collect::<Vec<_>>(), [150]);
+        assert!(cap_victims(&f, &ctx, 150).is_empty(), "it fits the cap");
+        let busy = Busy {
+            cache_dirs: vec![child],
+            ..Busy::default()
+        };
+        let (f, ctx) = scanned(&s, busy, &alive, 0);
+        assert!(cap_victims(&f, &ctx, 0).is_empty(), "a job uses the child");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn a_cache_reached_through_a_junction_inside_a_listed_cache_is_counted() {
+        let t = tmp("through");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
+        let target = tmp("through-target");
+        let _scratch_target = crate::mirror::Scratch(target.clone());
+        file(&t.join("jest_cache").join("a"), 100);
+        file(&target.join("sub").join("b"), 50);
+        let link = t.join("jest_cache").join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let command = format!("jest --cacheDirectory=\"{}\"", link.join("sub").display());
+        let s = src(&t, "D:\\nowhere\\tests", &command);
+        let alive = |_| false;
+        let (f, _) = scanned(&s, Busy::default(), &alive, 0);
+        let mut sizes: Vec<_> = f.iter().map(|f| f.size).collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [50, 100]);
+        std::fs::remove_dir(&link).unwrap();
+    }
+
+    #[test]
     fn cleanup_frees_only_the_allowed_folders() {
         let t = tmp("clean");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         file(&t.join("jt-1-100").join("a"), 10); // finished and old
         file(&t.join("jt-2-100").join("a"), 20); // pid alive
         file(&t.join("jest_gone").join("a").join("b"), 40);
@@ -858,7 +1085,9 @@ mod tests {
     #[test]
     fn a_junction_is_removed_itself_and_never_followed() {
         let t = tmp("junction");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         let target = tmp("junction-target");
+        let _scratch_target = crate::mirror::Scratch(target.clone());
         file(&target.join("precious.txt"), 1000);
         let link = t.join("jest_link");
         let made = std::process::Command::new("cmd")
@@ -869,9 +1098,12 @@ mod tests {
             .map(|o| o.status.success())
             .unwrap_or(false);
         assert!(made, "mklink /J failed");
-        let s = src(&t, "D:\\nowhere\\tests", "jest");
+        let command = format!("jest --cacheDirectory=\"{}\"", link.join("sub").display());
+        std::fs::create_dir_all(target.join("sub")).unwrap();
+        let s = src(&t, "D:\\nowhere\\tests", &command);
         let alive = |_| false;
         let (f, ctx) = scanned(&s, Busy::default(), &alive, 0);
+        assert_eq!(f.len(), 2, "the folder below the link keeps its row");
         let l = by_name(&f, "jest_link");
         assert!(
             l.link && l.size == 0 && l.files == 0,
@@ -893,7 +1125,9 @@ mod tests {
     #[test]
     fn a_junction_inside_a_folder_is_not_followed_by_measure_or_delete() {
         let t = tmp("junction-in");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         let target = tmp("junction-in-target");
+        let _scratch_target = crate::mirror::Scratch(target.clone());
         file(&target.join("precious.txt"), 1000);
         file(&t.join("jest_a").join("x"), 3);
         let made = std::process::Command::new("cmd")

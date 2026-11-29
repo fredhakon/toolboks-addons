@@ -40,8 +40,15 @@ pub fn router(shared: Shared) -> Router {
             "/known_red",
             get(crate::known_red::get).post(crate::known_red::add),
         )
+        .layer(middleware::from_fn_with_state(shared.clone(), seen))
         .layer(middleware::from_fn(loopback_only))
         .with_state(shared)
+}
+
+/// Notes when a script last asked for something; the AI setup section shows it.
+async fn seen(State(s): State<Shared>, req: HttpRequest, next: Next) -> Response {
+    s.lock().script_seen = Some(crate::winproc::local_minutes());
+    next.run(req).await
 }
 
 async fn loopback_only(
@@ -98,11 +105,18 @@ struct AcquireBody {
     #[serde(default)]
     priority: i32,
     log_glob: Option<String>,
+    /// The exact path of the job's log; wins over `log_glob`.
+    log_path: Option<String>,
     shell_pid: Option<u32>,
     win_pid: Option<u32>,
     #[serde(default)]
     requeue_ok: bool,
     requeue_of: Option<Ticket>,
+    suites: Option<u32>,
+    max_workers: Option<u32>,
+    label: Option<String>,
+    #[serde(default)]
+    rdb: bool,
 }
 
 /// New request (`kind` ...) or re-poll (`ticket`). A new waiting request answers at once so the client can show
@@ -117,11 +131,16 @@ async fn acquire(State(s): State<Shared>, Json(b): Json<AcquireBody>) -> Respons
                 command: b.command,
                 requester: b.requester,
                 priority: b.priority,
-                log_glob: b.log_glob,
+                log_glob: b.log_path.or(b.log_glob),
                 shell_pid: b.shell_pid,
                 win_pid: b.win_pid,
                 requeue_ok: b.requeue_ok,
                 requeue_of: b.requeue_of,
+                suites: b.suites,
+                max_workers: b.max_workers,
+                label: b.label,
+                rdb: b.rdb,
+                pid_start: None,
             };
             (s.acquire(req), true)
         }
@@ -140,14 +159,14 @@ async fn acquire(State(s): State<Shared>, Json(b): Json<AcquireBody>) -> Respons
         tokio::pin!(notified);
         notified.as_mut().enable();
         let reply = match s.poll(ticket) {
-            (Poll::Granted { workers }, _) => {
+            Poll::Granted { workers } => {
                 json!({"status": "granted", "ticket": ticket, "workers": workers})
             }
-            (Poll::Cancelled { reason }, _) => {
+            Poll::Cancelled { reason } => {
                 json!({"status": "cancelled", "ticket": ticket, "reason": reason})
             }
-            (Poll::Unknown, _) => return ok(false),
-            (Poll::Waiting { position }, eta) => {
+            Poll::Unknown => return ok(false),
+            Poll::Waiting { position, why } => {
                 let moved = first_position.is_some_and(|p| p != position);
                 if !(fresh || moved || tokio::time::Instant::now() >= deadline) {
                     first_position.get_or_insert(position);
@@ -157,8 +176,7 @@ async fn acquire(State(s): State<Shared>, Json(b): Json<AcquireBody>) -> Respons
                     }
                     continue;
                 }
-                let eta = eta.unwrap_or(0.0).round() as u64;
-                json!({"status": "waiting", "ticket": ticket, "position": position, "eta_secs": eta})
+                json!({"status": "waiting", "ticket": ticket, "position": position, "why": why})
             }
         };
         return Json(reply).into_response();
@@ -170,10 +188,14 @@ struct StartedBody {
     ticket: Ticket,
     pid: Option<u32>,
     log_glob: Option<String>,
+    log_path: Option<String>,
+    phase: Option<String>,
+    lane: Option<String>,
 }
 
 async fn started(State(s): State<Shared>, Json(b): Json<StartedBody>) -> Response {
-    ok(s.started(b.ticket, b.pid, b.log_glob))
+    let log = b.log_path.or(b.log_glob);
+    ok(s.started(b.ticket, b.pid, log, b.phase.as_deref(), b.lane.as_deref()))
 }
 
 #[derive(Deserialize)]
@@ -217,7 +239,7 @@ async fn resume(State(s): State<Shared>) -> Response {
     ok(true)
 }
 
-/// `GET /orphans`: the same list as the Orphans tab (a process snapshot, so off the async workers).
+/// `GET /orphans`: the same list as the Orphans section of Cleanup (a process snapshot, so off the async workers).
 async fn orphans_list(State(s): State<Shared>) -> Json<Value> {
     let rows = tokio::task::spawn_blocking(move || crate::orphans::scan(&s))
         .await
@@ -353,8 +375,187 @@ pub fn resolve_glob(pattern: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::state::{AppState, Deps};
+    use crate::state::{AppState, Deps, FixedLoad, Shared};
+    use serde_json::Value;
     use std::io::{Read, Write};
+
+    /// A JSON POST; returns the whole response.
+    fn post_json(port: u16, path: &str, body: &str) -> String {
+        let mut s = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let len = body.len();
+        write!(
+            s,
+            "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}"
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_exact_log_path_is_optional_and_wins_over_the_pattern() {
+        // A scratch mirror dir: the default one is the machine-wide slot dir.
+        let config = Config {
+            mirror_dir: crate::mirror::scratch_dir("broker"),
+            ..Config::default()
+        };
+        let shared = AppState::new(config, None, Deps::fake());
+        shared.lock().cores = 32;
+        let (port, _stop) = bind(&shared, 0).await.unwrap();
+        let s = shared.clone();
+        tokio::task::spawn_blocking(move || {
+            let log = |s: &Shared| s.lock().sched.running[0].req.log_glob.clone();
+            // An old client's body.
+            let old = r#"{"kind":"jest","log_glob":"jt-1-*"}"#;
+            let r = post_json(port, "/acquire", old);
+            assert!(r.contains(r#""status":"granted""#), "{r}");
+            assert_eq!(log(&s).as_deref(), Some("jt-1-*"));
+            assert!(s.lock().script_seen.is_some(), "a script was heard");
+            let t = s.lock().sched.running[0].ticket;
+            let body =
+                format!(r#"{{"ticket":{t},"log_glob":"jt-2-*","log_path":"C:/a/jest.log"}}"#);
+            assert!(post_json(port, "/started", &body).contains("200 OK"));
+            assert_eq!(log(&s).as_deref(), Some("C:/a/jest.log"));
+            let body = format!(r#"{{"ticket":{t}}}"#);
+            assert!(post_json(port, "/started", &body).contains("200 OK"));
+            assert_eq!(log(&s).as_deref(), Some("C:/a/jest.log"), "kept");
+            s.release(t, None);
+            post_json(
+                port,
+                "/acquire",
+                r#"{"kind":"jest","log_path":"C:/b/jest.log"}"#,
+            );
+            assert_eq!(log(&s).as_deref(), Some("C:/b/jest.log"));
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A broker on a fixed load, with its own mirror dir.
+    async fn admission(tag: &str, ram_free_gb: f32) -> (Shared, u16, impl Sized) {
+        let config = Config {
+            mirror_dir: crate::mirror::scratch_dir(tag),
+            ram_free_min_gb: 3.0,
+            ..Config::default()
+        };
+        let mut deps = Deps::fake();
+        deps.load = Box::new(FixedLoad {
+            cpu: 0.0,
+            ram_free_gb,
+        });
+        let shared = AppState::new(config, None, deps);
+        shared.lock().cores = 32;
+        let (port, stop) = bind(&shared, 0).await.unwrap();
+        (shared, port, stop)
+    }
+
+    /// Sends an acquire and returns the reply's JSON.
+    fn ask(port: u16, body: &str) -> Value {
+        let r = post_json(port, "/acquire", body);
+        // The body is the last line of the response.
+        serde_json::from_str(r.lines().last().unwrap()).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e3_jobs_start_while_their_cores_fit_not_by_slot_count() {
+        let (s, port, _stop) = admission("e3", 64.0).await;
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..3 {
+                let r = ask(port, r#"{"kind":"jest"}"#);
+                assert_eq!(r["status"], "granted", "{r}");
+            }
+            let st = s.status_json();
+            assert!(st.get("free_slots").is_none(), "{st}");
+            assert!(st["free_cores"].is_u64(), "{st}");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e4_a_second_grant_does_not_count_the_ram_the_first_was_promised() {
+        // 6 GB free, 3 GB reserve: room for exactly one type check of 3 GB.
+        let (s, port, _stop) = admission("e4", 6.0).await;
+        tokio::task::spawn_blocking(move || {
+            assert_eq!(ask(port, r#"{"kind":"tsc"}"#)["status"], "granted");
+            assert_eq!(ask(port, r#"{"kind":"tsc"}"#)["status"], "waiting");
+            let st = s.status_json();
+            let why = st["queue"][0]["why"].as_str().unwrap_or_default();
+            assert!(why.contains("RAM"), "{st}");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e5_every_queued_job_says_why_it_waits() {
+        let (s, port, _stop) = admission("e5", 64.0).await;
+        tokio::task::spawn_blocking(move || {
+            s.set_paused(true);
+            let r = ask(port, r#"{"kind":"jest"}"#);
+            ask(port, r#"{"kind":"tsc"}"#);
+            assert_eq!(r["why"], "The queue is paused.", "{r}");
+            let st = s.status_json();
+            for i in 0..2 {
+                assert_eq!(st["queue"][i]["why"], "The queue is paused.", "{st}");
+                assert!(st["queue"][i].get("eta_secs").is_none(), "{st}");
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e7_the_new_fields_are_optional_and_cap_the_workers() {
+        let (_s, port, _stop) = admission("e7", 64.0).await;
+        tokio::task::spawn_blocking(move || {
+            // An old client's body: the grant stays within what jt.sh runs.
+            let old = ask(port, r#"{"kind":"jest","command":"jest"}"#);
+            assert!((1..=8).contains(&old["workers"].as_u64().unwrap()), "{old}");
+            let one = ask(
+                port,
+                r#"{"kind":"jest","suites":1,"label":"meta/a.test.ts","rdb":true}"#,
+            );
+            assert_eq!(one["workers"], 1, "{one}");
+            let capped = ask(port, r#"{"kind":"jest","max_workers":3}"#);
+            assert_eq!(capped["workers"], 3, "{capped}");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e7_started_takes_an_optional_phase_and_lane() {
+        let (s, port, _stop) = admission("e7-phase", 64.0).await;
+        tokio::task::spawn_blocking(move || {
+            let t = ask(port, r#"{"kind":"jest","rdb":true}"#)["ticket"].clone();
+            let send = |body: String| {
+                assert!(post_json(port, "/started", &body).contains(r#""status":"ok""#));
+                s.status_json()["running"][0].clone()
+            };
+            // An old script sends neither.
+            let r = send(format!(r#"{{"ticket":{t}}}"#));
+            assert!(r["phase"].is_null() && r["lane"].is_null(), "{r}");
+            let r = send(format!(r#"{{"ticket":{t},"phase":"lane-wait"}}"#));
+            assert_eq!(r["phase"], "lane-wait", "{r}");
+            let r = send(format!(r#"{{"ticket":{t},"phase":"run","lane":"B"}}"#));
+            assert_eq!(
+                (&r["phase"], &r["lane"]),
+                (&"run".into(), &"B".into()),
+                "{r}"
+            );
+            // A bare call keeps them; an unusable value is dropped, not stored.
+            let r = send(format!(r#"{{"ticket":{t},"phase":"<b>","lane":""}}"#));
+            assert_eq!(
+                (&r["phase"], &r["lane"]),
+                (&"run".into(), &"B".into()),
+                "{r}"
+            );
+        })
+        .await
+        .unwrap();
+    }
 
     /// One raw HTTP request to the broker; returns the status line.
     fn http(port: u16, method: &str, path: &str, content_type: Option<&str>) -> String {

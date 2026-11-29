@@ -1,7 +1,6 @@
 //! The two suite lists, edited as plain text: flaky suites (part of the config, saved with Settings' Apply) and the
 //! known-red list (`known-red.txt` in the data folder, saved on its own).
 use super::ok_color;
-use crate::lanes::data_dir;
 use crate::state::Shared;
 use egui::Ui;
 use std::path::Path;
@@ -51,7 +50,7 @@ pub(crate) fn flaky(ui: &mut Ui, st: &mut State, list: &mut Vec<String>) {
 }
 
 pub(crate) fn known_red(ui: &mut Ui, st: &mut State, shared: &Shared) {
-    let path = data_dir(shared).join("known-red.txt");
+    let path = shared.data_dir().join("known-red.txt");
     let k = &mut st.known;
     if !k.loaded {
         load(k, &path);

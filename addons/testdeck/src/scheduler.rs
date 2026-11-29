@@ -117,6 +117,10 @@ pub struct Running {
     pub used_cores: Option<f32>,
     /// RAM of the job's processes at the last tick.
     pub ram_gb: f32,
+    /// What the client last reported at `/started`: "lane-wait", "lane-start", "run".
+    pub phase: Option<String>,
+    /// The database lane it reported.
+    pub lane: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -483,6 +487,8 @@ impl Scheduler {
                 cpu_mask: 0,
                 used_cores: None,
                 ram_gb: 0.0,
+                phase: None,
+                lane: None,
             });
         }
         self.explain(cfg, env, blocked);

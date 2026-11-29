@@ -144,7 +144,14 @@ fn start() -> anyhow::Result<Core> {
     let config = Config::load(&path)
         .map_err(|e| anyhow::anyhow!("cannot read {}: {e:#}", path.display()))?;
     let history = Arc::new(History::open(&History::path_beside(&path))?);
+    // A scratch run (`TOOLBOKS_DATA_DIR`, the protocol tests) must not start or stop the machine's lanes.
+    let lane_host: Arc<dyn lanes::Host> = if std::env::var_os("TOOLBOKS_DATA_DIR").is_some() {
+        Arc::new(lanes::NoLanes)
+    } else {
+        Arc::new(lanes::GateHost)
+    };
     let deps = Deps {
+        lanes: lane_host,
         proc_ctl: Arc::new(winproc::WinProc),
         sink: history.clone(),
         idle: Arc::new(idle::WinIdle),
@@ -173,6 +180,7 @@ fn start() -> anyhow::Result<Core> {
             }
         }
     });
+    lanes::spawn_poller(shared.clone());
     let broker_error = Arc::new(Mutex::new(None));
     let (s, err) = (shared.clone(), broker_error.clone());
     std::thread::spawn(move || {
@@ -246,7 +254,7 @@ impl NativeAddon for Testdeck {
         self.page
     }
 
-    /// Drops the page caches (the lanes poller, the history query, the jest log tracker); the broker keeps running.
+    /// Drops the page caches (the history query, the jest log tracker); the broker keeps running.
     fn suspend(&mut self) {
         self.app = None;
     }

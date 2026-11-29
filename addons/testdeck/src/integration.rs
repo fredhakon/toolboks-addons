@@ -421,14 +421,18 @@ fn fallback_works(gate: &Path) -> Result<(), String> {
     }
 }
 
-/// Runs Git Bash (never the WSL bash.exe on PATH) for at most 15 s; returns (success, stdout + stderr).
-fn run_bash(args: &[&str], env: &[(&str, String)]) -> Result<(bool, String), String> {
-    let bash = ["ProgramFiles", "ProgramFiles(x86)"]
+/// Git Bash under Program Files.
+pub(crate) fn git_bash() -> Option<PathBuf> {
+    ["ProgramFiles", "ProgramFiles(x86)"]
         .iter()
         .filter_map(std::env::var_os)
         .map(|p| PathBuf::from(p).join("Git").join("bin").join("bash.exe"))
         .find(|p| p.is_file())
-        .ok_or("Git Bash not found under Program Files")?;
+}
+
+/// Runs Git Bash (never the WSL bash.exe on PATH) for at most 15 s; returns (success, stdout + stderr).
+fn run_bash(args: &[&str], env: &[(&str, String)]) -> Result<(bool, String), String> {
+    let bash = git_bash().ok_or("Git Bash not found under Program Files")?;
     let mut cmd = Command::new(bash);
     cmd.args(args)
         .stdin(Stdio::null())

@@ -4,6 +4,7 @@
 //! terminates it in one call. The jobs never get kill-on-close: nothing in them dies when Testdeck exits.
 //! shortcut: processes a root spawned before `track` are not members. `track` runs at the grant, before the client
 //! knows it was granted, so only a client that registers late (`/started` with a new pid) has such processes.
+use crate::lanes::Mysqld;
 use crate::scheduler::Ticket;
 use crate::state::{ProcCtl, Usage};
 use std::collections::{BTreeMap, HashMap};
@@ -12,6 +13,10 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use windows::core::{BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, FILETIME, HANDLE};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER,
+};
+use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
     JobObjectBasicAccountingInformation, JobObjectBasicLimitInformation,
@@ -418,6 +423,99 @@ fn job_members(job: HANDLE) -> Vec<u32> {
     }
 }
 
+/// Pid of the process that listens on TCP `port`, IPv4 or IPv6.
+fn listener_pid(port: u16) -> Option<u32> {
+    // (address family, bytes per row, offset of the local port, offset of the owning pid)
+    for (family, row, port_at, pid_at) in [(AF_INET, 24, 8, 20), (AF_INET6, 56, 20, 52)] {
+        let mut size = 0u32;
+        let mut table: Vec<u32> = Vec::new();
+        // The first call asks for the size; the table can grow between the two.
+        for _ in 0..4 {
+            let buffer = (!table.is_empty()).then(|| table.as_mut_ptr().cast());
+            let r = unsafe {
+                GetExtendedTcpTable(
+                    buffer,
+                    &mut size,
+                    false,
+                    u32::from(family.0),
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                )
+            };
+            if r == 0 && !table.is_empty() {
+                break;
+            }
+            table = vec![0; (size as usize).div_ceil(4) + 1];
+        }
+        let words = table.len();
+        let count = table.first().copied().unwrap_or(0) as usize;
+        let found = (0..count).find_map(|i| {
+            let at = |offset: usize| table.get((4 + i * row + offset) / 4).copied();
+            // The port is in network byte order in the low two bytes.
+            let local = (at(port_at)? as u16).swap_bytes();
+            (local == port && (4 + (i + 1) * row) / 4 <= words)
+                .then(|| at(pid_at))
+                .flatten()
+        });
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+/// Image path, CPU seconds, working set and age of a process.
+fn process_figures(pid: u32) -> Option<(String, Mysqld)> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut name = [0u16; 1024];
+        let mut len = name.len() as u32;
+        let named =
+            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(name.as_mut_ptr()), &mut len);
+        let (mut created, mut exited, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        let times = GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user);
+        let mut memory = PROCESS_MEMORY_COUNTERS::default();
+        let measured = GetProcessMemoryInfo(
+            h,
+            &mut memory,
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        );
+        let _ = CloseHandle(h);
+        named.ok()?;
+        times.ok()?;
+        measured.ok()?;
+        // FILETIME: 100 ns units since 1601.
+        let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let born = (ticks(created) / 10_000_000).saturating_sub(11_644_473_600);
+        Some((
+            String::from_utf16_lossy(&name[..len as usize]),
+            Mysqld {
+                pid,
+                cpu_secs: (ticks(kernel) + ticks(user)) as f64 / 1e7,
+                ram_bytes: memory.WorkingSetSize as u64,
+                up_secs: now.saturating_sub(born),
+            },
+        ))
+    }
+}
+
+/// The figures of the `mysqld.exe` listening on `port`; None when nothing or another program listens there.
+pub fn listening_mysqld(port: u16) -> Option<Mysqld> {
+    let (image, figures) = process_figures(listener_pid(port)?)?;
+    image
+        .to_ascii_lowercase()
+        .ends_with("\\mysqld.exe")
+        .then_some(figures)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,6 +570,22 @@ mod tests {
             let _ = CloseHandle(h);
             (class, own)
         }
+    }
+
+    #[test]
+    fn e10_the_listener_of_a_port_is_found_and_only_mysqld_is_reported() {
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let l = std::net::TcpListener::bind(address).unwrap();
+            let port = l.local_addr().unwrap().port();
+            assert_eq!(listener_pid(port), Some(std::process::id()), "{address}");
+            assert!(
+                listening_mysqld(port).is_none(),
+                "this process is no mysqld"
+            );
+        }
+        let (image, me) = process_figures(std::process::id()).unwrap();
+        assert!(image.to_ascii_lowercase().ends_with(".exe"), "{image}");
+        assert!(me.ram_bytes > 1 << 20 && me.up_secs < 3600, "{me:?}");
     }
 
     #[test]

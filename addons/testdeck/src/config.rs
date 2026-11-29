@@ -46,6 +46,8 @@ pub struct Config {
     pub stall_minutes: u32,
     /// End the processes still running 30 s after their job was released, instead of only listing them.
     pub kill_leftovers: bool,
+    /// Start a database lane early when a real-DB job waits in the queue and no lane is free.
+    pub lane_prewarm: bool,
     /// Below this free RAM the newest non-gate job is killed and requeued at the head.
     pub ram_kill_free_gb: f32,
     /// Toast when a gate, or any run at least this long, ends.
@@ -92,6 +94,7 @@ impl Default for Config {
             flaky_suites: vec!["rate-limit/api-v1-edge-and-parser-select".into()],
             stall_minutes: 10,
             kill_leftovers: false,
+            lane_prewarm: true,
             ram_kill_free_gb: 2.0,
             toast_min_minutes: 5,
             night_window_enabled: false,

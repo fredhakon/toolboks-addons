@@ -181,10 +181,13 @@ struct StartedBody {
     pid: Option<u32>,
     log_glob: Option<String>,
     log_path: Option<String>,
+    phase: Option<String>,
+    lane: Option<String>,
 }
 
 async fn started(State(s): State<Shared>, Json(b): Json<StartedBody>) -> Response {
-    ok(s.started(b.ticket, b.pid, b.log_path.or(b.log_glob)))
+    let log = b.log_path.or(b.log_glob);
+    ok(s.started(b.ticket, b.pid, log, b.phase.as_deref(), b.lane.as_deref()))
 }
 
 #[derive(Deserialize)]
@@ -514,6 +517,38 @@ mod tests {
             assert_eq!(one["workers"], 1, "{one}");
             let capped = ask(port, r#"{"kind":"jest","max_workers":3}"#);
             assert_eq!(capped["workers"], 3, "{capped}");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e7_started_takes_an_optional_phase_and_lane() {
+        let (s, port, _stop) = admission("e7-phase", 64.0).await;
+        tokio::task::spawn_blocking(move || {
+            let t = ask(port, r#"{"kind":"jest","rdb":true}"#)["ticket"].clone();
+            let send = |body: String| {
+                assert!(post_json(port, "/started", &body).contains(r#""status":"ok""#));
+                s.status_json()["running"][0].clone()
+            };
+            // An old script sends neither.
+            let r = send(format!(r#"{{"ticket":{t}}}"#));
+            assert!(r["phase"].is_null() && r["lane"].is_null(), "{r}");
+            let r = send(format!(r#"{{"ticket":{t},"phase":"lane-wait"}}"#));
+            assert_eq!(r["phase"], "lane-wait", "{r}");
+            let r = send(format!(r#"{{"ticket":{t},"phase":"run","lane":"B"}}"#));
+            assert_eq!(
+                (&r["phase"], &r["lane"]),
+                (&"run".into(), &"B".into()),
+                "{r}"
+            );
+            // A bare call keeps them; an unusable value is dropped, not stored.
+            let r = send(format!(r#"{{"ticket":{t},"phase":"<b>","lane":""}}"#));
+            assert_eq!(
+                (&r["phase"], &r["lane"]),
+                (&"run".into(), &"B".into()),
+                "{r}"
+            );
         })
         .await
         .unwrap();

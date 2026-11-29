@@ -1,11 +1,11 @@
 //! Shared broker state: the scheduler plus what surrounds it (config, load, mirror), and the operations that the
 //! HTTP API, the tick loop and the UI call. Every operation locks `core` briefly and wakes the long-polls.
 use crate::config::Config;
-use crate::mirror::Mirror;
+use crate::lanes;
+use crate::mirror::{Mirror, MirrorJob};
 use crate::progress::JobProgress;
 use crate::scheduler::{
     owner_cores, Capacity, EndReason, Env, Finished, Kind, Poll, Request, Scheduler, Secs, Ticket,
-    MAX_RUNNING,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -221,10 +221,11 @@ pub struct Deps {
     pub sink: Arc<dyn JobSink>,
     pub idle: Arc<dyn IdleSource>,
     pub load: Box<dyn LoadSource>,
+    pub lanes: Arc<dyn lanes::Host>,
 }
 
 impl Deps {
-    /// No process control, no history, no idle detection and a quiet fixed load.
+    /// No process control, no history, no idle detection, no lanes and a quiet fixed load.
     pub fn fake() -> Self {
         Self {
             proc_ctl: Arc::new(NoProcCtl),
@@ -234,6 +235,7 @@ impl Deps {
                 cpu: 10.0,
                 ram_free_gb: 16.0,
             }),
+            lanes: Arc::new(lanes::NoLanes),
         }
     }
 }
@@ -260,7 +262,6 @@ pub struct Core {
     pub stale_jobs: u32,
     /// Logical CPU cores of this PC.
     pub cores: u32,
-    pub mirror: Mirror,
     /// The port the listener is bound to (differs from `config.port` when that is 0).
     pub bound_port: Option<u16>,
 }
@@ -433,6 +434,13 @@ impl Core {
 
 const MIB: f32 = 1024.0 * 1024.0;
 
+/// A short plain word from a client (a phase or a lane name), else None.
+fn word(v: Option<&str>) -> Option<String> {
+    v.filter(|v| (1..=16).contains(&v.len()))
+        .filter(|v| v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        .map(str::to_string)
+}
+
 /// Every logical core but the lowest `keep`, which stay free for the owner; 0 = no lock.
 fn shared_mask(cores: u32, keep: u32) -> u64 {
     let n = cores.min(64);
@@ -456,6 +464,9 @@ pub struct AppState {
     load_source: Mutex<Box<dyn LoadSource>>,
     /// Stall and RAM guard state (`guard.rs`).
     pub guard: Mutex<crate::guard::Guard>,
+    pub lanes: Arc<lanes::Lanes>,
+    /// Taken before `core`, never while it is held: the slot dirs are written outside the core lock.
+    pub mirror: Mutex<Mirror>,
     epoch: Instant,
     epoch_unix: f64,
 }
@@ -469,9 +480,9 @@ impl AppState {
         let mut load = Load::default();
         let mut source = deps.load;
         source.refresh(0.0, &mut load);
+        let mirror = Mirror::new(config.mirror_path());
         let core = Core {
             sched: Scheduler::new(),
-            mirror: Mirror::new(config.mirror_path()),
             config,
             config_path,
             load,
@@ -481,7 +492,7 @@ impl AppState {
             job_stats: HashMap::new(),
             user_mode_manual: false,
             idle_secs: deps.idle.idle_secs(),
-            foreign_busy: 0,
+            foreign_busy: mirror.foreign_busy(),
             stale_jobs: 0,
             cores: crate::config::threads(),
             bound_port: None,
@@ -494,6 +505,8 @@ impl AppState {
             idle: deps.idle,
             load_source: Mutex::new(source),
             guard: Mutex::new(crate::guard::Guard::default()),
+            lanes: lanes::Lanes::new(deps.lanes),
+            mirror: Mutex::new(mirror),
             epoch: Instant::now(),
             epoch_unix: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -519,9 +532,32 @@ impl AppState {
         self.notify.notify_waiters();
     }
 
-    /// Runs admission and mirrors each grant into the slot dir; returns how many jobs it granted.
+    fn lock_mirror(&self) -> MutexGuard<'_, Mirror> {
+        self.mirror.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Makes the mirrored slot dirs match the running jobs. The mirror lock is taken first, so two syncs cannot
+    /// apply their lists out of order; the core lock is held only to copy the list.
+    fn sync_mirror(&self) {
+        let mut mirror = self.lock_mirror();
+        let jobs: Vec<MirrorJob> = {
+            let c = self.lock();
+            c.sched
+                .running
+                .iter()
+                .map(|r| MirrorJob {
+                    ticket: r.ticket,
+                    gate: r.req.kind == Kind::Gate && c.config.gate_exclusive,
+                    shell_pid: r.req.shell_pid,
+                    win_pid: r.req.win_pid,
+                })
+                .collect()
+        };
+        mirror.sync(&jobs);
+    }
+
+    /// Runs admission; returns how many jobs it granted.
     fn admit_locked(c: &mut Core, now: Secs, proc_ctl: &dyn ProcCtl) -> usize {
-        c.foreign_busy = c.mirror.foreign_busy();
         c.stale_jobs = c
             .ended
             .iter()
@@ -531,15 +567,10 @@ impl AppState {
         let env = c.env(now);
         let grants = c.sched.admit(&c.config, &env);
         for &(t, _) in &grants {
-            if let Some(r) = c.sched.running.iter().find(|r| r.ticket == t) {
-                let gate = r.req.kind == Kind::Gate && c.config.gate_exclusive;
-                let (shell_pid, win_pid) = (r.req.shell_pid, r.req.win_pid);
-                // Under the core lock, so a client polling for its grant cannot see it before its job is set up.
-                if let Some(pid) = win_pid {
-                    c.track(proc_ctl, t, pid, now);
-                }
-                // shortcut: when an old script took the slot dir first, the grant stands without a mirror dir.
-                c.mirror.grant(t, gate, MAX_RUNNING, shell_pid, win_pid);
+            let pid = c.sched.running.iter().find(|r| r.ticket == t);
+            // Under the core lock, so a client polling for its grant cannot see it before its job is set up.
+            if let Some(pid) = pid.and_then(|r| r.req.win_pid) {
+                c.track(proc_ctl, t, pid, now);
             }
         }
         grants.len()
@@ -554,6 +585,7 @@ impl AppState {
             Self::admit_locked(&mut g, now, &*self.proc_ctl);
             out
         };
+        self.sync_mirror();
         self.changed();
         out
     }
@@ -575,10 +607,22 @@ impl AppState {
         self.lock().sched.poll(t, now)
     }
 
-    pub fn started(&self, t: Ticket, win_pid: Option<u32>, log_glob: Option<String>) -> bool {
+    /// `phase` and `lane` are what the client says it is doing; absent or unusable ones keep the last value.
+    pub fn started(
+        &self,
+        t: Ticket,
+        win_pid: Option<u32>,
+        log_glob: Option<String>,
+        phase: Option<&str>,
+        lane: Option<&str>,
+    ) -> bool {
         let now = self.now();
         let mut c = self.lock();
         let ok = c.sched.started(t, win_pid, log_glob, now);
+        if let Some(r) = c.sched.running.iter_mut().find(|r| r.ticket == t) {
+            r.phase = word(phase).or(r.phase.take());
+            r.lane = word(lane).or(r.lane.take());
+        }
         // A client that names its runner here (not at the grant) gets that process into its job from now on.
         if let Some(pid) = win_pid.filter(|_| ok) {
             c.track(&*self.proc_ctl, t, pid, now);
@@ -597,7 +641,6 @@ impl AppState {
             if let Some(f) = &f {
                 c.end(f);
             }
-            c.mirror.release(t);
             f
         });
         let Some(f) = f else {
@@ -630,11 +673,7 @@ impl AppState {
 
     /// Kills a running job's processes, or cancels a queued request.
     pub fn kill(&self, t: Ticket) -> bool {
-        let f = self.with_admit(|c, now| {
-            let f = c.sched.kill(t, now);
-            c.mirror.release(t);
-            f
-        });
+        let f = self.with_admit(|c, now| c.sched.kill(t, now));
         let Some(f) = f else { return self.cancel(t) };
         self.proc_ctl.kill(t);
         self.proc_ctl.forget(t);
@@ -710,6 +749,7 @@ impl AppState {
             .filter_map(|&(t, _)| Some((t, self.proc_ctl.usage(t)?)))
             .collect();
         let idle = self.idle.idle_secs();
+        let foreign = self.lock_mirror().foreign_busy();
         let dead: Vec<u32> = jobs
             .iter()
             .filter_map(|&(_, p)| p)
@@ -749,11 +789,11 @@ impl AppState {
             }
             c.load = load;
             c.idle_secs = idle;
+            c.foreign_busy = foreign;
             let timeout = c.config.heartbeat_timeout_secs as Secs;
             let finished = c.sched.reap(now, timeout, &|p| !dead.contains(&p));
             for f in &finished {
                 c.end(f);
-                c.mirror.release(f.run.ticket);
             }
             // Only a change a long-poll can see wakes the waiting requests: a grant, an ended job, a dropped queue
             // entry (the positions behind it move) or user mode flipping.
@@ -767,6 +807,7 @@ impl AppState {
             c.sweep_leftovers(&*self.proc_ctl, now);
             (finished, changed)
         };
+        self.sync_mirror();
         if changed {
             self.changed();
         }
@@ -796,7 +837,6 @@ impl AppState {
             if let Some(f) = &f {
                 c.end(f);
             }
-            c.mirror.release(t);
             f
         });
         // None: the run ended on its own meanwhile; its work was still stopped.
@@ -910,6 +950,7 @@ impl AppState {
                     "cores": c.load.per_ticket.get(&r.ticket).map(|l| l.cpu),
                     "ram_mb": c.load.per_ticket.get(&r.ticket).map(|l| l.ram_mb),
                     "progress": c.progress.get(&r.ticket), "label": r.req.label, "rdb": r.req.rdb,
+                    "phase": r.phase, "lane": r.lane,
                 })
             })
             .collect();
@@ -1321,6 +1362,55 @@ mod tests {
     }
 
     #[test]
+    fn e11_the_slot_dirs_are_written_while_the_core_stays_free() {
+        let s = state_from(Deps::fake());
+        // A slow disk: the mirror is busy.
+        let busy = s.lock_mirror();
+        let dir = busy.dir().to_path_buf();
+        let worker = {
+            let s = s.clone();
+            std::thread::spawn(move || s.acquire(request(None)))
+        };
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        // The grant is visible, and the core lock free, before any dir exists.
+        while s.core.try_lock().map_or(0, |c| c.sched.running.len()) != 1 {
+            assert!(Instant::now() < deadline, "the grant waits for the mirror");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!dir.join("1").exists());
+        drop(busy);
+        let t = worker.join().unwrap();
+        assert!(dir.join("1").is_dir());
+        // Every running job has its dir, also beyond the old slot count, and loses it at its end.
+        let more: Vec<_> = (0..5).map(|_| s.acquire(request(None))).collect();
+        assert_eq!(s.lock().sched.running.len(), 6);
+        assert!((1..=6).all(|n| dir.join(n.to_string()).is_dir()));
+        s.release(t, None);
+        assert!(!dir.join("1").exists());
+        for t in more {
+            s.kill(t);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn e11_the_tick_counts_the_dirs_of_old_scripts() {
+        let s = state_from(Deps::fake());
+        let dir = s.lock_mirror().dir().to_path_buf();
+        std::fs::create_dir(dir.join("excl")).unwrap();
+        s.tick();
+        assert_eq!(s.lock().foreign_busy, crate::mirror::FOREIGN_EXCL_WEIGHT);
+        assert!(matches!(
+            s.poll(s.acquire(request(None))),
+            Poll::Waiting { .. }
+        ));
+        std::fs::remove_dir(dir.join("excl")).unwrap();
+        s.tick();
+        assert_eq!(s.lock().sched.running.len(), 1);
+        assert!(dir.join("1").is_dir());
+    }
+
+    #[test]
     fn a_grant_tracks_the_client_tree_before_the_client_can_see_it() {
         let rec = Arc::new(Recorder::default());
         let s = state_with(rec.clone());
@@ -1337,9 +1427,9 @@ mod tests {
         let rec = Arc::new(Recorder::default());
         let s = state_with(rec.clone());
         let t = s.acquire(request(None));
-        assert!(s.started(t, Some(777), None));
+        assert!(s.started(t, Some(777), None, None, None));
         assert!(
-            !s.started(t + 99, Some(888), None),
+            !s.started(t + 99, Some(888), None, None, None),
             "an unknown ticket tracks nothing"
         );
         let calls = rec.took();

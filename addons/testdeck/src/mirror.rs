@@ -1,6 +1,6 @@
 //! Mirrors broker grants into the bash file queue's slot dir (`%TEMP%\jt-slots`), so scripts that do not know
 //! Testdeck still see busy slots, and counts the slot dirs those scripts hold ("foreign busy").
-use crate::scheduler::Ticket;
+use crate::scheduler::{Ticket, MAX_RUNNING};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,16 @@ use std::time::{Duration, SystemTime};
 pub const FOREIGN_MAX_AGE: Duration = Duration::from_secs(2 * 3600);
 /// A foreign `excl` dir means an old gate.sh holds the whole PC, so it counts as this many busy slots.
 pub const FOREIGN_EXCL_WEIGHT: u32 = 1000;
+
+/// A running job as the slot dirs show it.
+#[derive(Clone, Copy, Debug)]
+pub struct MirrorJob {
+    pub ticket: Ticket,
+    /// Holds the whole PC (`excl`).
+    pub gate: bool,
+    pub shell_pid: Option<u32>,
+    pub win_pid: Option<u32>,
+}
 
 #[derive(Debug)]
 pub struct Mirror {
@@ -62,6 +72,25 @@ impl Mirror {
     pub fn release(&mut self, t: Ticket) {
         if let Some(d) = self.owned.remove(&t) {
             let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    /// Releases the dirs of ended jobs, then creates the missing ones of the running jobs.
+    pub fn sync(&mut self, running: &[MirrorJob]) {
+        let ended: Vec<Ticket> = self
+            .owned
+            .keys()
+            .copied()
+            .filter(|t| !running.iter().any(|j| j.ticket == *t))
+            .collect();
+        for t in ended {
+            self.release(t);
+        }
+        for j in running {
+            if !self.owned.contains_key(&j.ticket) {
+                // shortcut: when an old script took every name first, the job runs without a dir until one is free.
+                self.grant(j.ticket, j.gate, MAX_RUNNING, j.shell_pid, j.win_pid);
+            }
         }
     }
 

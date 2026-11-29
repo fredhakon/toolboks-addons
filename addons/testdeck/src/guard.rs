@@ -281,6 +281,8 @@ mod tests {
                     cpu_mask: 0,
                     used_cores: None,
                     ram_gb: 0.0,
+                    phase: None,
+                    lane: None,
                 });
             }
         }

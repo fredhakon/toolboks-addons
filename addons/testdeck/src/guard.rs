@@ -250,16 +250,8 @@ mod tests {
         });
         let mut deps = Deps::fake();
         deps.proc_ctl = ctl.clone();
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let config = Config {
-            mirror_dir: std::env::temp_dir()
-                .join(format!(
-                    "td-guard-test-{}-{}",
-                    std::process::id(),
-                    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                ))
-                .to_string_lossy()
-                .into_owned(),
+            mirror_dir: crate::mirror::scratch_dir("guard"),
             ..Config::default()
         };
         let s = AppState::new(config, None, deps);

@@ -11,7 +11,22 @@ const KNOWN_RED_HEADER: &str =
 #[derive(Default)]
 pub(crate) struct State {
     flaky_text: String,
+    /// The flaky text was typed in and is not in the config yet.
+    flaky_unsaved: bool,
     known: Known,
+}
+
+impl State {
+    pub(super) fn unsaved(&self) -> bool {
+        self.flaky_unsaved
+    }
+
+    /// Puts the typed flaky suites into `list`, when there are any.
+    pub(super) fn commit(&mut self, list: &mut Vec<String>) {
+        if std::mem::take(&mut self.flaky_unsaved) {
+            *list = parse(&self.flaky_text);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -35,17 +50,19 @@ fn parse(text: &str) -> Vec<String> {
 /// One suite path or fragment per line; the list is `flaky_suites` of the config.
 pub(crate) fn flaky(ui: &mut Ui, st: &mut State, list: &mut Vec<String>) {
     ui.label(egui::RichText::new("Flaky suites").strong());
-    ui.weak("A run whose only failures are listed here reruns them once alone. One path or fragment per line. Saved as you type.");
-    // A draft that changed from outside (Revert) wins over the text; typing keeps both equal.
-    if parse(&st.flaky_text) != *list {
+    ui.weak("A run whose only failures are listed here reruns them once alone. One path or fragment per line. Saved when you leave the box.");
+    // A list that changed from outside wins over the text, but never over an edit not saved yet.
+    if !st.flaky_unsaved && parse(&st.flaky_text) != *list {
         st.flaky_text = list.join("\n");
     }
     let edit = egui::TextEdit::multiline(&mut st.flaky_text)
         .font(egui::TextStyle::Monospace)
         .desired_rows(4)
         .desired_width(f32::INFINITY);
-    if ui.add(edit).changed() {
-        *list = parse(&st.flaky_text);
+    let r = ui.add(edit);
+    st.flaky_unsaved |= r.changed();
+    if !r.has_focus() {
+        st.commit(list);
     }
 }
 

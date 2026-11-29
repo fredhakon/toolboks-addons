@@ -167,7 +167,7 @@ impl Config {
             std::fs::create_dir_all(dir)?;
         }
         // Through a temp file and a rename: a crash mid-write must not leave a broken config.toml (it stops the broker).
-        crate::integration::atomic_write(path, toml::to_string_pretty(self)?.as_bytes())
+        crate::scripts::atomic_write(path, toml::to_string_pretty(self)?.as_bytes())
             .map_err(anyhow::Error::msg)
     }
 

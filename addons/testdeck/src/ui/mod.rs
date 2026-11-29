@@ -222,6 +222,9 @@ impl TestdeckApp {
         if ui.input(|i| i.pointer.any_released()) {
             ui.ctx().request_repaint();
         }
+        if page != SETTINGS_PAGE {
+            settings::leave(&mut self.settings, shared);
+        }
         let snap = hub.snapshot();
         let starting = |l: &crate::lanes::Lane| l.status == crate::lanes::Status::Starting;
         if !snap.running.is_empty()
@@ -259,6 +262,13 @@ impl TestdeckApp {
             }
             _ => settings::show(ui, &mut self.settings, &snap, shared),
         }
+    }
+}
+
+/// The host drops the page state when it shows something else (`suspend`): an edit in it is saved first.
+impl Drop for TestdeckApp {
+    fn drop(&mut self) {
+        settings::leave(&mut self.settings, &self.hub.shared);
     }
 }
 
@@ -363,14 +373,15 @@ mod tests {
 
     /// An app on an empty broker with no history file.
     fn app() -> (TestdeckApp, Shared) {
+        app_with(Deps::fake())
+    }
+
+    fn app_with(deps: Deps) -> (TestdeckApp, Shared) {
         let config = crate::config::Config {
-            mirror_dir: std::env::temp_dir()
-                .join(format!("td-ui-test-{}", std::process::id()))
-                .to_string_lossy()
-                .into_owned(),
+            mirror_dir: crate::mirror::scratch_dir("ui"),
             ..Default::default()
         };
-        let shared = AppState::new(config, None, Deps::fake());
+        let shared = AppState::new(config, None, deps);
         let history = crate::history::History::open(std::path::Path::new(":memory:")).unwrap();
         (TestdeckApp::new(shared.clone(), Arc::new(history)), shared)
     }
@@ -547,7 +558,7 @@ mod tests {
         std::fs::write(dir.join("claude/gate/jt.sh"), "x").unwrap();
         std::fs::write(dir.join("claude/gate/testdeck-client.sh"), "x").unwrap();
         app.disk.temp = Some(dir.join("temp"));
-        app.settings.ai.dirs = Some(crate::integration::Dirs {
+        app.settings.ai.dirs = Some(crate::scripts::Dirs {
             gate: dir.join("claude/gate"),
             claude: dir.join("claude"),
         });
@@ -848,5 +859,188 @@ mod tests {
         ] {
             assert_eq!(strip_gate_script(full), shown, "{full}");
         }
+    }
+
+    /// One frame of `page` with `events`: every text drawn and the middle of it.
+    fn frame(
+        app: &mut TestdeckApp,
+        ctx: &egui::Context,
+        page: usize,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Pos2)> {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let middle = t.pos + t.galley.rect.center().to_vec2();
+                    out.push((t.galley.text().to_string(), middle));
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 6000.0),
+            )),
+            events,
+            // Short enough between press and release to be a click, long enough between two clicks not to be a double one.
+            time: Some(ctx.input(|i| i.time) + 0.1),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| app.show(ui, page, None));
+        output.textures_delta.clear();
+        let mut out = Vec::new();
+        output.shapes.iter().for_each(|c| texts(&c.shape, &mut out));
+        out
+    }
+
+    /// Clicks the first place that shows exactly `text`, with the pointer events a mouse sends.
+    #[track_caller]
+    fn click(app: &mut TestdeckApp, ctx: &egui::Context, page: usize, text: &str) {
+        frame(app, ctx, page, Vec::new());
+        let drawn = frame(app, ctx, page, Vec::new());
+        let found = drawn.iter().find(|(t, _)| t == text);
+        let pos = found
+            .unwrap_or_else(|| panic!("{text:?} is not drawn: {drawn:?}"))
+            .1;
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(app, ctx, page, vec![egui::Event::PointerMoved(pos)]);
+        frame(app, ctx, page, vec![button(true)]);
+        frame(app, ctx, page, vec![button(false)]);
+        frame(app, ctx, page, Vec::new());
+    }
+
+    /// Jobs that keep one process until ended, and a record of what the buttons asked for.
+    #[derive(Default)]
+    struct Jobs(std::sync::Mutex<Vec<String>>);
+
+    impl crate::state::ProcCtl for Jobs {
+        fn is_alive(&self, _win_pid: u32) -> bool {
+            false
+        }
+        fn usage(&self, _t: u64) -> Option<crate::state::Usage> {
+            Some(crate::state::Usage {
+                cpu_secs: 0.0,
+                ram_bytes: 1 << 20,
+                processes: 1,
+                native: true,
+            })
+        }
+        fn limit(&self, t: u64, _affinity: u64, _below_normal: bool) -> bool {
+            self.0.lock().unwrap().push(format!("unlimit {t}"));
+            true
+        }
+        fn end_job(&self, t: u64) {
+            self.0.lock().unwrap().push(format!("end {t}"));
+        }
+    }
+
+    #[test]
+    fn the_cleanup_buttons_do_what_they_say() {
+        let jobs = Arc::new(Jobs::default());
+        let (mut app, shared) = app_with(Deps {
+            proc_ctl: jobs.clone(),
+            ..Deps::fake()
+        });
+        let dir = scratch(&mut app, "click");
+        app.orphans.seed(Vec::new());
+        for ticket in [11, 12] {
+            shared.lock().ended.push(Leftover {
+                ticket,
+                requester: "me".into(),
+                command: "jest".into(),
+                win_pid: None,
+                // Long past the grace, so a Kill's own sweep keeps it listed.
+                ended_at: -1000.0,
+                reason: crate::scheduler::EndReason::Released,
+                listed: true,
+                processes: 1,
+                ram_mb: 1.0,
+                client_alive: false,
+            });
+        }
+        let listed = || -> Vec<u64> { shared.lock().ended.iter().map(|e| e.ticket).collect() };
+        draw_when(&mut app, CLEANUP_PAGE, 1200.0, |a| a.disk.ready());
+        let ctx = egui::Context::default();
+
+        click(&mut app, &ctx, CLEANUP_PAGE, "Kill");
+        assert_eq!(listed(), [12]);
+        assert_eq!(*jobs.0.lock().unwrap(), ["end 11"]);
+        click(&mut app, &ctx, CLEANUP_PAGE, "Ignore");
+        assert!(listed().is_empty());
+        assert_eq!(*jobs.0.lock().unwrap(), ["end 11", "unlimit 12"]);
+
+        assert!(!shared.lock().config.kill_leftovers);
+        let auto = "End leftovers 30 s after their job ends";
+        click(&mut app, &ctx, CLEANUP_PAGE, auto);
+        assert!(shared.lock().config.kill_leftovers);
+
+        let cache = dir.join("temp/jest_cache");
+        click(&mut app, &ctx, CLEANUP_PAGE, "Clean up 2 KB");
+        assert!(cache.exists(), "nothing is deleted before Confirm");
+        click(&mut app, &ctx, CLEANUP_PAGE, "Confirm");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while cache.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Confirm did not delete"
+            );
+            std::thread::yield_now();
+        }
+        let left = std::fs::read_dir(dir.join("temp")).unwrap().count();
+        assert_eq!(left, 1, "the young run folder stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_typed_flaky_suite_is_saved_when_the_box_or_the_page_is_left() {
+        let (mut app, shared) = app();
+        let dir = scratch(&mut app, "flaky");
+        let saved = dir.join("config.toml");
+        {
+            let mut c = shared.lock();
+            c.config.flaky_suites = vec!["alpha".into()];
+            c.config_path = Some(saved.clone());
+        }
+        let ctx = egui::Context::default();
+        let flaky = || shared.lock().config.flaky_suites.join(",");
+        let type_x = |app: &mut TestdeckApp| {
+            let before = flaky();
+            click(app, &ctx, SETTINGS_PAGE, &before);
+            let _ = std::fs::remove_file(&saved);
+            frame(
+                app,
+                &ctx,
+                SETTINGS_PAGE,
+                vec![egui::Event::Text("x".into())],
+            );
+            frame(app, &ctx, SETTINGS_PAGE, Vec::new());
+            assert_eq!(flaky(), before, "not applied while typing");
+            assert!(!saved.exists(), "not saved while typing");
+        };
+        let assert_saved = |count: usize| {
+            assert_eq!(flaky().matches('x').count(), count, "{}", flaky());
+            let on_disk = crate::config::Config::load(&saved).unwrap();
+            assert_eq!(on_disk.flaky_suites.join(","), flaky());
+        };
+
+        type_x(&mut app);
+        click(&mut app, &ctx, SETTINGS_PAGE, "Suite lists");
+        assert_saved(1);
+
+        type_x(&mut app);
+        frame(&mut app, &ctx, OVERVIEW_PAGE, Vec::new());
+        assert_saved(2);
+
+        type_x(&mut app);
+        drop(app);
+        assert_saved(3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

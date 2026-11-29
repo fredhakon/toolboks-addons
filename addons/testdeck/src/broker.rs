@@ -396,10 +396,7 @@ mod tests {
     async fn the_exact_log_path_is_optional_and_wins_over_the_pattern() {
         // A scratch mirror dir: the default one is the machine-wide slot dir.
         let config = Config {
-            mirror_dir: std::env::temp_dir()
-                .join(format!("td-broker-test-{}", std::process::id()))
-                .to_string_lossy()
-                .into_owned(),
+            mirror_dir: crate::mirror::scratch_dir("broker"),
             ..Config::default()
         };
         let shared = AppState::new(config, None, Deps::fake());
@@ -437,10 +434,7 @@ mod tests {
     /// A broker on a fixed load, with its own mirror dir.
     async fn admission(tag: &str, ram_free_gb: f32) -> (Shared, u16, impl Sized) {
         let config = Config {
-            mirror_dir: std::env::temp_dir()
-                .join(format!("td-admit-{tag}-{}", std::process::id()))
-                .to_string_lossy()
-                .into_owned(),
+            mirror_dir: crate::mirror::scratch_dir(tag),
             ram_free_min_gb: 3.0,
             ..Config::default()
         };

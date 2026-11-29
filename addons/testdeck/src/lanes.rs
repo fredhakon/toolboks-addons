@@ -112,7 +112,7 @@ fn slashes(p: &Path) -> String {
 }
 
 fn run_bash(args: &[&str]) -> Result<i32, String> {
-    let bash = crate::integration::git_bash().ok_or("Git Bash not found under Program Files")?;
+    let bash = crate::scripts::git_bash().ok_or("Git Bash not found under Program Files")?;
     let mut cmd = Command::new(bash);
     cmd.args(args)
         // The scripts' test mode would keep the server a child of this process.
@@ -1248,7 +1248,7 @@ TEAM_RDB_IDLE_MIN=20 # minutes
     /// The real wrapper against a stand-in script in a temp folder: no lane is touched.
     #[test]
     fn e10_the_starter_runs_under_the_lane_lock_and_then_starts_the_watcher() {
-        if crate::integration::git_bash().is_none() {
+        if crate::scripts::git_bash().is_none() {
             return;
         }
         let d = scratch("wrapper");

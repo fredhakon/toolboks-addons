@@ -111,3 +111,105 @@ pub fn kill(s: &AppState, pid: u32, start_unix: u64) -> bool {
     }
     still
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{Deps, Leftover, ProcCtl};
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// Ticket 7's job object holds whatever the test puts in it.
+    #[derive(Default)]
+    struct Job(Mutex<Vec<u32>>);
+
+    impl ProcCtl for Job {
+        fn is_alive(&self, _win_pid: u32) -> bool {
+            false
+        }
+        fn members(&self, t: u64) -> Vec<u32> {
+            if t == 7 {
+                self.0.lock().unwrap().clone()
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    #[test]
+    fn a_process_in_a_job_object_is_not_an_orphan() {
+        let dir = std::env::temp_dir().join(format!("td-orphan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // ping under a name the finder looks for; `start` leaves it without a living parent.
+        let exe = dir.join("tsc.exe");
+        let system = std::env::var("SystemRoot").unwrap();
+        std::fs::copy(format!("{system}\\System32\\PING.EXE"), &exe).unwrap();
+        let started = Command::new("cmd")
+            .args(["/C", "start", "", "/B"])
+            .arg(&exe)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(started.success());
+        // Only the process this test started: it runs from the test's own folder.
+        let tail = std::path::Path::new(dir.file_name().unwrap()).join("tsc.exe");
+        let ours = || {
+            let mut sys = System::new();
+            let kind = ProcessRefreshKind::nothing().with_exe(UpdateKind::Always);
+            sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+            sys.processes()
+                .iter()
+                .find(|(_, p)| p.exe().is_some_and(|e| e.ends_with(&tail)))
+                .map(|(pid, _)| pid.as_u32())
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let pid = loop {
+            if let Some(pid) = ours() {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "the child never showed up");
+            std::thread::yield_now();
+        };
+
+        let job = Arc::new(Job::default());
+        let config = crate::config::Config {
+            mirror_dir: crate::mirror::scratch_dir("orphan"),
+            ..Default::default()
+        };
+        let deps = Deps {
+            proc_ctl: job.clone(),
+            ..Deps::fake()
+        };
+        let s = AppState::new(config, None, deps);
+        s.lock().ended.push(Leftover {
+            ticket: 7,
+            requester: String::new(),
+            command: String::new(),
+            win_pid: None,
+            ended_at: 0.0,
+            reason: crate::scheduler::EndReason::Released,
+            listed: false,
+            processes: 1,
+            ram_mb: 0.0,
+            client_alive: false,
+        });
+        let listed = || scan(&s).iter().any(|o| o.pid == pid);
+        let outside = listed();
+        job.0.lock().unwrap().push(pid);
+        let member = listed();
+
+        // Ended and the folder removed before the asserts, so a failure leaves nothing behind.
+        let _ = Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .output();
+        while std::fs::remove_dir_all(&dir).is_err() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(outside, "outside every job it is an orphan");
+        assert!(!member, "a job's member is not");
+    }
+}

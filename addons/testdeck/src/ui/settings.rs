@@ -58,13 +58,28 @@ pub(crate) fn show(ui: &mut Ui, st: &mut State, snap: &Snapshot, shared: &Shared
         if ui.input(|i| i.pointer.any_down()) {
             st.pending = Some(d);
         } else {
-            st.error = shared
-                .set_config(d)
-                .err()
-                .map(|e| format!("Applied, but saving config.toml failed: {e:#}"));
+            save(st, shared, d);
             ui.ctx().request_repaint();
         }
     }
+}
+
+fn save(st: &mut State, shared: &Shared, d: Config) {
+    st.error = shared
+        .set_config(d)
+        .err()
+        .map(|e| format!("Applied, but saving config.toml failed: {e:#}"));
+}
+
+/// Saves what the page still holds when it stops being drawn: a dragged value, or a text box that kept the focus.
+pub(crate) fn leave(st: &mut State, shared: &Shared) {
+    let pending = st.pending.take();
+    if pending.is_none() && !st.lists.unsaved() {
+        return;
+    }
+    let mut d = pending.unwrap_or_else(|| shared.lock().config.clone());
+    st.lists.commit(&mut d.flaky_suites);
+    save(st, shared, d);
 }
 
 /// The cards in as many columns as fit, filled row by row.
@@ -432,7 +447,7 @@ mod tests {
             ),
         };
         let mut st = State::default();
-        st.ai.dirs = Some(crate::integration::Dirs {
+        st.ai.dirs = Some(crate::scripts::Dirs {
             gate: dir.join("gate"),
             claude: dir.clone(),
         });
@@ -462,6 +477,12 @@ mod tests {
         assert_eq!(Config::load(&path).unwrap().stall_minutes, 33, "saved");
         frame(&mut st, Vec::new());
         assert_eq!(shared.lock().config.disk_limit_gb, 5000.0);
+        // A value still held when the page stops being drawn is saved too.
+        let mut held = hub.snapshot().config;
+        held.stall_minutes = 44;
+        st.pending = Some(held);
+        leave(&mut st, &shared);
+        assert_eq!(Config::load(&path).unwrap().stall_minutes, 44);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

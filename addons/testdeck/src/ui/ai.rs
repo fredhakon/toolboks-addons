@@ -1,7 +1,7 @@
 //! The AI setup section of Settings: whether the scripts agents run are there and current, and the instruction text
 //! for CLAUDE.md. The scripts belong to claude-team-setup; nothing here writes them.
 use super::theme;
-use crate::integration::{self, Dirs, Script, Status};
+use crate::scripts::{self, Dirs, Script, Status};
 use egui::{Align, Layout, RichText};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
@@ -28,7 +28,7 @@ impl State {
         let dirs = self.dirs();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let _ = tx.send(integration::check(&dirs));
+            let _ = tx.send(scripts::check(&dirs));
         });
         self.pending = Some(rx);
     }

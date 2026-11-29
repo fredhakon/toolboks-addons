@@ -27,6 +27,31 @@ pub struct Mirror {
     owned: HashMap<Ticket, PathBuf>,
 }
 
+#[cfg(test)]
+const SCRATCH: &str = "td-scratch-mirror-";
+
+/// A test's own mirror folder (the default one is the machine-wide slot dir); the broker that uses it removes it.
+#[cfg(test)]
+pub(crate) fn scratch_dir(tag: &str) -> String {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!("{SCRATCH}{tag}-{}-{n}", std::process::id());
+    std::env::temp_dir()
+        .join(name)
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(test)]
+impl Drop for Mirror {
+    fn drop(&mut self) {
+        let name = self.dir.file_name().map(|n| n.to_string_lossy());
+        if name.is_some_and(|n| n.starts_with(SCRATCH)) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
 impl Mirror {
     pub fn new(dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&dir);

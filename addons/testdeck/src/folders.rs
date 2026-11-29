@@ -241,6 +241,17 @@ impl Sources {
                 add(d, Kind::Cache, owner, Some(&from_msys(&j.cwd)));
             }
         }
+        // A cache below another listed cache is in that one's size and goes with it: a second row would count it
+        // twice against the total and the cap. A link is not measured into, so what is listed below it stays.
+        let parents: Vec<PathBuf> = out
+            .iter()
+            .filter(|f| f.kind == Kind::Cache && !f.link)
+            .map(|f| norm(&f.path))
+            .collect();
+        out.retain(|f| {
+            let p = norm(&f.path);
+            f.kind != Kind::Cache || !parents.iter().any(|d| p != *d && p.starts_with(d))
+        });
         out
     }
 }
@@ -977,6 +988,27 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_inside_a_listed_cache_is_counted_once() {
+        let t = tmp("nested");
+        let child = t.join("jest_cache").join("child");
+        file(&t.join("jest_cache").join("a"), 100);
+        file(&child.join("b"), 50);
+        let command = format!("jest --cacheDirectory=\"{}\"", child.display());
+        let s = src(&t, "D:\\nowhere\\tests", &command);
+        let alive = |_| false;
+        let (f, ctx) = scanned(&s, Busy::default(), &alive, 0);
+        assert_eq!(f.iter().map(|f| f.size).collect::<Vec<_>>(), [150]);
+        assert!(cap_victims(&f, &ctx, 150).is_empty(), "it fits the cap");
+        let busy = Busy {
+            cache_dirs: vec![child],
+            ..Busy::default()
+        };
+        let (f, ctx) = scanned(&s, busy, &alive, 0);
+        assert!(cap_victims(&f, &ctx, 0).is_empty(), "a job uses the child");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
     fn cleanup_frees_only_the_allowed_folders() {
         let t = tmp("clean");
         file(&t.join("jt-1-100").join("a"), 10); // finished and old
@@ -1010,9 +1042,12 @@ mod tests {
             .map(|o| o.status.success())
             .unwrap_or(false);
         assert!(made, "mklink /J failed");
-        let s = src(&t, "D:\\nowhere\\tests", "jest");
+        let command = format!("jest --cacheDirectory=\"{}\"", link.join("sub").display());
+        std::fs::create_dir_all(target.join("sub")).unwrap();
+        let s = src(&t, "D:\\nowhere\\tests", &command);
         let alive = |_| false;
         let (f, ctx) = scanned(&s, Busy::default(), &alive, 0);
+        assert_eq!(f.len(), 2, "the folder below the link keeps its row");
         let l = by_name(&f, "jest_link");
         assert!(
             l.link && l.size == 0 && l.files == 0,

@@ -126,40 +126,45 @@ pub(crate) fn show(ui: &mut egui::Ui, st: &mut State, shared: &Shared) {
             &["PID", "Name", "Command line", "RAM", "Age", "Worktree", ""],
         );
         for o in rows.iter() {
-            cells(ui, &COLUMNS, |ui, i| match i {
-                0 => {
-                    ui.label(theme::mono(o.pid.to_string()));
-                }
-                1 => long(ui, RichText::new(&o.name), &o.name),
-                2 => long(ui, theme::mono(&o.cmd).color(theme::TEXT2), &o.cmd),
-                3 => {
-                    ui.label(theme::mono(super::overview::ram_text(o.ram_mb)));
-                }
-                4 => {
-                    ui.label(theme::mono(super::clock(o.age_secs as f64)));
-                }
-                5 => {
-                    let tree = if o.worktree.is_empty() {
-                        "-"
-                    } else {
-                        &o.worktree
-                    };
-                    long(ui, theme::mono(tree), tree);
-                }
-                _ => {
-                    let button = egui::Button::new(RichText::new("Kill").color(theme::RED));
-                    let r = ui
-                        .add_enabled(!busy, button)
-                        .on_hover_text(format!("Kill pid {} and its children", o.pid));
-                    if theme::clicked(ui, &r, ("orphan-kill", o.pid)) {
-                        kill = Some(o.clone());
-                    }
-                }
-            });
+            row(ui, o, busy, &mut kill);
         }
     });
     if kill.is_some() {
         st.spawn(shared, kill);
         ui.ctx().request_repaint();
     }
+}
+
+/// One orphan; its Kill button puts it in `kill`.
+fn row(ui: &mut egui::Ui, o: &Orphan, busy: bool, kill: &mut Option<Orphan>) {
+    cells(ui, &COLUMNS, |ui, i| match i {
+        0 => {
+            ui.label(theme::mono(o.pid.to_string()));
+        }
+        1 => long(ui, RichText::new(&o.name), &o.name),
+        2 => long(ui, theme::mono(&o.cmd).color(theme::TEXT2), &o.cmd),
+        3 => {
+            ui.label(theme::mono(super::overview::ram_text(o.ram_mb)));
+        }
+        4 => {
+            ui.label(theme::mono(super::clock(o.age_secs as f64)));
+        }
+        5 => {
+            let tree = if o.worktree.is_empty() {
+                "-"
+            } else {
+                &o.worktree
+            };
+            long(ui, theme::mono(tree), tree);
+        }
+        _ => {
+            let button = egui::Button::new(RichText::new("Kill").color(theme::RED));
+            let r = ui
+                .add_enabled(!busy, button)
+                .on_hover_text(format!("Kill pid {} and its children", o.pid));
+            if theme::clicked(ui, &r, ("orphan-kill", o.pid)) {
+                *kill = Some(o.clone());
+            }
+        }
+    });
 }

@@ -1456,6 +1456,26 @@ mod tests {
         assert!(s.lock().ended.is_empty());
     }
 
+    #[test]
+    fn a_job_that_holds_another_clients_process_is_not_handed_over() {
+        let rec = Arc::new(Recorder::default());
+        let s = state_with(rec.clone());
+        let a = s.acquire(request(Some(91)));
+        // A child of that job holds its own ticket.
+        grant(&s, request(Some(92)));
+        rec.job(a, 0.0, &[91, 92]);
+        s.release(a, Some(0));
+        rec.took();
+        let b = grant(&s, request(Some(91)));
+        let calls = rec.took();
+        assert!(
+            !calls.iter().any(|c| c.starts_with("hand_over")),
+            "{calls:?}"
+        );
+        assert!(calls.contains(&format!("track {b} 91")), "{calls:?}");
+        assert_eq!(s.lock().ended[0].ticket, a);
+    }
+
     fn state_with(ctl: Arc<dyn ProcCtl>) -> Shared {
         let mut deps = Deps::fake();
         deps.proc_ctl = ctl;
@@ -1465,16 +1485,8 @@ mod tests {
     /// A broker on a 32 core PC.
     fn state_from(deps: Deps) -> Shared {
         // A scratch mirror dir: the default one is the real machine-wide slot dir, whose busy slots would block a grant.
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let config = Config {
-            mirror_dir: std::env::temp_dir()
-                .join(format!(
-                    "td-state-test-{}-{}",
-                    std::process::id(),
-                    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                ))
-                .to_string_lossy()
-                .into_owned(),
+            mirror_dir: crate::mirror::scratch_dir("state"),
             ..Config::default()
         };
         let s = AppState::new(config, None, deps);
@@ -1596,7 +1608,8 @@ mod tests {
             true
         }
         fn kill_descendants(&self, _t: Ticket) -> usize {
-            let (s, t) = self.state.lock().unwrap().clone().unwrap();
+            // Taken, not cloned: the broker holds this probe, so a kept handle would never drop it or its mirror dir.
+            let (s, t) = self.state.lock().unwrap().take().unwrap();
             *self.marked_at_kill.lock().unwrap() = Some(s.lock().sched.is_requeued(t));
             self.native
         }

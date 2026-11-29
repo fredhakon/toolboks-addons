@@ -140,37 +140,41 @@ fn leftovers(ui: &mut Ui, snap: &Snapshot, shared: &Shared) {
             &["Ticket", "Agent", "Job", "Processes", "RAM", ""],
         );
         for l in &snap.leftovers {
-            cells(ui, &LEFTOVER_COLUMNS, |ui, i| match i {
-                0 => {
-                    ui.label(theme::mono(l.ticket.to_string()));
-                }
-                1 => long(ui, theme::mono(&l.requester), &l.requester),
-                2 => long(
-                    ui,
-                    RichText::new(job_line(l, snap.now)).color(theme::TEXT),
-                    &l.command,
-                ),
-                3 => {
-                    ui.label(theme::mono(processes(l.processes)));
-                }
-                4 => {
-                    ui.label(theme::mono(super::overview::ram_text(l.ram_mb)));
-                }
-                _ => {
-                    let kill = ui
-                        .button(RichText::new("Kill").color(theme::RED))
-                        .on_hover_text(format!("Kill leftovers of ticket {}", l.ticket));
-                    if theme::clicked(ui, &kill, ("clean-kill", l.ticket)) {
-                        shared.kill_leftover(l.ticket);
-                    }
-                    let ignore = ui
-                        .button("Ignore")
-                        .on_hover_text("Leaves them running and stops listing them");
-                    if theme::clicked(ui, &ignore, ("clean-ignore", l.ticket)) {
-                        shared.ignore_leftover(l.ticket);
-                    }
-                }
-            });
+            leftover_row(ui, l, snap.now, shared);
+        }
+    });
+}
+
+fn leftover_row(ui: &mut Ui, l: &Leftover, now: f64, shared: &Shared) {
+    cells(ui, &LEFTOVER_COLUMNS, |ui, i| match i {
+        0 => {
+            ui.label(theme::mono(l.ticket.to_string()));
+        }
+        1 => long(ui, theme::mono(&l.requester), &l.requester),
+        2 => long(
+            ui,
+            RichText::new(job_line(l, now)).color(theme::TEXT),
+            &l.command,
+        ),
+        3 => {
+            ui.label(theme::mono(processes(l.processes)));
+        }
+        4 => {
+            ui.label(theme::mono(super::overview::ram_text(l.ram_mb)));
+        }
+        _ => {
+            let kill = ui
+                .button(RichText::new("Kill").color(theme::RED))
+                .on_hover_text(format!("Kill leftovers of ticket {}", l.ticket));
+            if theme::clicked(ui, &kill, ("clean-kill", l.ticket)) {
+                shared.kill_leftover(l.ticket);
+            }
+            let ignore = ui
+                .button("Ignore")
+                .on_hover_text("Leaves them running and stops listing them");
+            if theme::clicked(ui, &ignore, ("clean-ignore", l.ticket)) {
+                shared.ignore_leftover(l.ticket);
+            }
         }
     });
 }

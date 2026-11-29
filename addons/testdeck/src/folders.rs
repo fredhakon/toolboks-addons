@@ -645,7 +645,12 @@ mod tests {
         }
 
         let out = auto_clean(&s, &temp, Vec::new()).unwrap();
-        assert_eq!(out.removed, [finished.clone()], "{:?}", out.failed);
+        assert_eq!(
+            out.removed,
+            std::slice::from_ref(&finished),
+            "{:?}",
+            out.failed
+        );
         for kept in [
             &young, &written, &running, &queued, &other, &nested, &junction,
         ] {

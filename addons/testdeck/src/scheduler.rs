@@ -403,7 +403,9 @@ impl Scheduler {
             if busy > 0 {
                 return Err(format!("Waits for the whole PC: {busy} job(s) still run."));
             }
-            return Ok(cap.min(ram_workers).max(1));
+            // It is no jest run, so no per-job cap applies: `gate.sh` divides the usable cores among its lanes.
+            let by_ram = (free.ram_free_gb / per_worker).max(0.0) as u32;
+            return Ok(free.cores_usable.min(by_ram).max(1));
         }
         if free.jobs >= MAX_RUNNING {
             return Err(format!(
@@ -908,10 +910,43 @@ mod tests {
         let first = s.running[0].ticket;
         s.release(first, None, 1002.0);
         // The gate ignores the load.
-        assert_eq!(workers(&mut s, &cfg(), &env(1002.0, 100.0, 100.0)), [8]);
+        assert_eq!(workers(&mut s, &cfg(), &env(1002.0, 100.0, 100.0)), [30]);
         assert!(s.admit(&cfg(), &env(2000.0, 0.0, 100.0)).is_empty());
         assert_eq!(s.queue[0].why, "Waits for the gate to finish.");
         assert_eq!(s.capacity(&cfg(), &env(2000.0, 0.0, 100.0)).free_cores, 0);
+    }
+
+    #[test]
+    fn an_exclusive_gate_gets_the_usable_cores_within_the_ram_and_no_per_job_cap() {
+        let first = |c: &Config, e: Env| {
+            let mut s = Scheduler::new();
+            let r = Request {
+                max_workers: Some(8),
+                suites: Some(3),
+                ..req(Kind::Gate)
+            };
+            s.enqueue(r, 1000.0, true);
+            workers(&mut s, c, &e)[0]
+        };
+        let low = Config {
+            max_workers_per_job: 4,
+            ..cfg()
+        };
+        assert_eq!(first(&low, env(1000.0, 0.0, 100.0)), 30);
+        let user = Env {
+            user_mode: true,
+            gate_ask: false,
+            ..env(1000.0, 0.0, 100.0)
+        };
+        assert_eq!(first(&low, user), 28);
+        // 10.5 GB: 7.5 above the reserve, 0.75 per worker.
+        assert_eq!(first(&low, env(1000.0, 0.0, 10.5)), 10);
+        // Beside other jobs (not exclusive) the per-job cap holds.
+        let shared = Config {
+            gate_exclusive: false,
+            ..low
+        };
+        assert_eq!(first(&shared, env(1000.0, 0.0, 100.0)), 4);
     }
 
     #[test]

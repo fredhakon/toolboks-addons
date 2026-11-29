@@ -30,16 +30,6 @@ fn open_log(log: &std::path::Path) -> Result<(), String> {
         .map_err(|e| format!("Could not open the log: {e}"))
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_missing_log_is_reported_and_nothing_is_started() {
-        let gone = std::env::temp_dir().join("testdeck-no-such-lane.log");
-        let said = super::open_log(&gone).unwrap_err();
-        assert!(said.starts_with("No log file at"), "{said}");
-    }
-}
-
 pub(crate) fn show(ui: &mut Ui, st: &mut State, snap: &Snapshot, shared: &Shared) {
     let now = shared.now();
     let lanes = &snap.lanes;
@@ -329,4 +319,14 @@ fn events(ui: &mut Ui, snap: &Snapshot) {
                 }
             });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_missing_log_is_reported_and_nothing_is_started() {
+        let gone = std::env::temp_dir().join("testdeck-no-such-lane.log");
+        let said = super::open_log(&gone).unwrap_err();
+        assert!(said.starts_with("No log file at"), "{said}");
+    }
 }

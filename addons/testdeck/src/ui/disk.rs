@@ -169,7 +169,7 @@ pub(crate) fn show(
     });
     ui.weak(
         "jt-* run folders and jest caches in %TEMP%, and the jest caches of the projects the history knows. A cleanup \
-         removes finished jt-* folders over an hour old and caches no running or queued job uses, plus the folders you \
+         removes finished jt-* folders over 24 hours old and caches no running or queued job uses, plus the folders you \
          tick. Junctions are removed, never followed.",
     );
     if total > (f64::from(limit_gb.max(0.0)) * GB as f64) as u64 {

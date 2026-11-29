@@ -31,6 +31,9 @@ pub trait ProcCtl: Send + Sync {
     }
     /// Locks the process and all its descendants to the CPU cores in `mask`; their new children inherit it.
     fn set_tree_affinity(&self, _win_pid: u32, _mask: u64) {}
+    /// Called once a tick under the core lock with the pids of every running ticket: whatever else was tracked
+    /// (job handles) can go. Runs under the lock so a ticket granted meanwhile is in the list.
+    fn forget_except(&self, _running: &[u32]) {}
 }
 
 /// Treats every process as alive and does nothing; staleness then comes from missed heartbeats only.
@@ -52,7 +55,7 @@ pub struct LoadPoint {
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct JobLoad {
-    /// Percent of the whole machine.
+    /// Cores in use: 1.0 is one fully busy core.
     pub cpu: f32,
     pub ram_mb: f32,
 }
@@ -304,11 +307,12 @@ impl AppState {
         self.notify.notify_waiters();
     }
 
-    /// Runs admission and mirrors each grant into the slot dir.
-    fn admit_locked(c: &mut Core, now: Secs, proc_ctl: &dyn ProcCtl) {
+    /// Runs admission and mirrors each grant into the slot dir; returns how many jobs it granted.
+    fn admit_locked(c: &mut Core, now: Secs, proc_ctl: &dyn ProcCtl) -> usize {
         c.foreign_busy = c.mirror.foreign_busy();
         let env = c.env(now);
-        for (t, _) in c.sched.admit(&c.config, &env) {
+        let grants = c.sched.admit(&c.config, &env);
+        for &(t, _) in &grants {
             if let Some(r) = c.sched.running.iter().find(|r| r.ticket == t) {
                 let gate = r.req.kind == Kind::Gate && c.config.gate_exclusive;
                 // Under the core lock, so a client polling for its grant cannot see it before its tree is tracked.
@@ -320,6 +324,7 @@ impl AppState {
                     .grant(t, gate, c.config.slots, r.req.shell_pid, r.req.win_pid);
             }
         }
+        grants.len()
     }
 
     /// Runs `f` on the core, then admission, then wakes the long-polls.
@@ -462,9 +467,10 @@ impl AppState {
             .filter(|&p| !self.proc_ctl.is_alive(p))
             .collect();
         let mut affinities = Vec::new();
-        let (finished, priorities) = {
+        let (finished, priorities, changed) = {
             let mut g = self.lock();
             let c = &mut *g;
+            let (user_before, queued_before) = (c.user_mode(), c.sched.queue.len());
             c.load = load;
             c.idle_secs = idle;
             let timeout = c.config.heartbeat_timeout_secs as Secs;
@@ -472,7 +478,18 @@ impl AppState {
             for f in &finished {
                 c.mirror.release(f.run.ticket);
             }
-            Self::admit_locked(c, now, &*self.proc_ctl);
+            // Only a change a long-poll can see wakes the waiting requests: a grant, an ended job, a dropped queue
+            // entry (the positions behind it move) or user mode flipping.
+            let mut changed = !finished.is_empty() || c.sched.queue.len() != queued_before;
+            changed |= Self::admit_locked(c, now, &*self.proc_ctl) > 0;
+            changed |= c.user_mode() != user_before;
+            let running: Vec<u32> = c
+                .sched
+                .running
+                .iter()
+                .filter_map(|r| r.req.win_pid)
+                .collect();
+            self.proc_ctl.forget_except(&running);
             let user_mode = c.user_mode();
             let mut priorities = Vec::new();
             affinities.extend(assign_cores(c));
@@ -491,7 +508,7 @@ impl AppState {
                     r.below_normal = false;
                 }
             }
-            (finished, priorities)
+            (finished, priorities, changed)
         };
         for (p, below) in priorities {
             self.proc_ctl.set_tree_priority(p, below);
@@ -499,7 +516,9 @@ impl AppState {
         for (p, mask) in affinities {
             self.proc_ctl.set_tree_affinity(p, mask);
         }
-        self.changed();
+        if changed {
+            self.changed();
+        }
         for f in finished {
             self.finish(f);
         }
@@ -511,15 +530,22 @@ impl AppState {
     /// Returns false, and leaves the ticket running, when it has no native work to stop (e.g. a `--rdb` run still
     /// waiting for a lane): requeueing it would free no RAM and leave its client running without a slot.
     pub fn requeue(&self, t: Ticket) -> bool {
-        let pid = self
-            .lock()
-            .sched
-            .running
-            .iter()
-            .find(|r| r.ticket == t)
-            .and_then(|r| r.req.win_pid);
+        let now = self.now();
+        let pid = {
+            let mut c = self.lock();
+            let pid = c
+                .sched
+                .running
+                .iter()
+                .find(|r| r.ticket == t)
+                .and_then(|r| r.req.win_pid);
+            // Mark first, kill second: the client sees jest die and asks at once, and that heartbeat must already
+            // answer "requeue" (an "ok" there reports the stopped run as finished).
+            pid.filter(|_| c.sched.mark_requeue_pending(t, now))
+        };
         let Some(pid) = pid else { return false };
         if self.proc_ctl.kill_descendants(pid) == 0 {
+            self.lock().sched.forget_requeued(t);
             return false;
         }
         let f = self.with_admit(|c, now| {
@@ -810,8 +836,9 @@ mod tests {
         assert_eq!(running[1].cpu_mask, 0);
     }
 
-    /// Records the pids it is asked to track and whether the ticket was already visible as granted at that time.
-    struct Recorder(Mutex<Vec<u32>>);
+    /// Records the pids it is asked to track and the lists it is given to forget.
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<u32>>, Mutex<Vec<Vec<u32>>>);
     impl ProcCtl for Recorder {
         fn is_alive(&self, _win_pid: u32) -> bool {
             true
@@ -821,11 +848,14 @@ mod tests {
         fn track(&self, win_pid: u32) {
             self.0.lock().unwrap().push(win_pid);
         }
+        fn forget_except(&self, running: &[u32]) {
+            self.1.lock().unwrap().push(running.to_vec());
+        }
     }
 
-    fn state_with(rec: Arc<Recorder>) -> Shared {
+    fn state_with(ctl: Arc<dyn ProcCtl>) -> Shared {
         let mut deps = Deps::fake();
-        deps.proc_ctl = rec;
+        deps.proc_ctl = ctl;
         // A scratch mirror dir: the default one is the real machine-wide slot dir, whose busy slots would block a grant.
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let config = Config {
@@ -850,7 +880,7 @@ mod tests {
 
     #[test]
     fn a_grant_tracks_the_client_tree_before_the_client_can_see_it() {
-        let rec = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let rec = Arc::new(Recorder::default());
         let s = state_with(rec.clone());
         let t = s.acquire(request(Some(4242)));
         assert!(matches!(s.poll(t).0, Poll::Granted { .. }));
@@ -862,7 +892,7 @@ mod tests {
 
     #[test]
     fn started_with_a_runner_pid_tracks_it() {
-        let rec = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let rec = Arc::new(Recorder::default());
         let s = state_with(rec.clone());
         let t = s.acquire(request(None));
         assert!(s.started(t, Some(777), None));
@@ -871,5 +901,100 @@ mod tests {
             "an unknown ticket tracks nothing"
         );
         assert_eq!(*rec.0.lock().unwrap(), vec![777]);
+    }
+
+    /// `kill_descendants` stops `native` process trees; it notes whether the ticket was already marked as requeued
+    /// when the kill ran.
+    struct Probe {
+        native: usize,
+        state: Mutex<Option<(Shared, Ticket)>>,
+        marked_at_kill: Mutex<Option<bool>>,
+    }
+    impl ProcCtl for Probe {
+        fn is_alive(&self, _win_pid: u32) -> bool {
+            true
+        }
+        fn set_tree_priority(&self, _win_pid: u32, _below_normal: bool) {}
+        fn kill_tree(&self, _win_pid: u32) {}
+        fn kill_descendants(&self, _win_pid: u32) -> usize {
+            let (s, t) = self.state.lock().unwrap().clone().unwrap();
+            *self.marked_at_kill.lock().unwrap() = Some(s.lock().sched.is_requeued(t));
+            self.native
+        }
+    }
+
+    fn probed(native: usize) -> (Arc<Probe>, Shared, Ticket) {
+        let p = Arc::new(Probe {
+            native,
+            state: Mutex::new(None),
+            marked_at_kill: Mutex::new(None),
+        });
+        let s = state_with(p.clone());
+        let t = s.acquire(request(Some(5000)));
+        assert!(matches!(s.poll(t).0, Poll::Granted { .. }));
+        *p.state.lock().unwrap() = Some((s.clone(), t));
+        (p, s, t)
+    }
+
+    #[test]
+    fn requeue_marks_the_ticket_before_it_kills() {
+        let (p, s, t) = probed(1);
+        assert!(s.requeue(t));
+        assert_eq!(
+            *p.marked_at_kill.lock().unwrap(),
+            Some(true),
+            "a heartbeat between the kill and the mark would answer ok"
+        );
+        let c = s.lock();
+        assert!(c.sched.is_requeued(t));
+        assert!(c.sched.running.is_empty());
+    }
+
+    #[test]
+    fn requeue_with_nothing_to_stop_leaves_the_ticket_running_and_unmarked() {
+        let (p, s, t) = probed(0);
+        assert!(!s.requeue(t));
+        assert_eq!(*p.marked_at_kill.lock().unwrap(), Some(true));
+        let c = s.lock();
+        assert!(!c.sched.is_requeued(t), "the mark is cleared again");
+        assert_eq!(c.sched.running.len(), 1);
+        drop(c);
+        assert!(!s.requeue(t + 99), "an unknown ticket is not requeued");
+        assert!(!s.lock().sched.is_requeued(t + 99));
+    }
+
+    #[test]
+    fn the_tick_hands_the_running_pids_to_the_job_cleanup() {
+        let rec = Arc::new(Recorder::default());
+        let s = state_with(rec.clone());
+        s.acquire(request(Some(4242)));
+        s.tick();
+        assert_eq!(rec.1.lock().unwrap().last(), Some(&vec![4242]));
+    }
+
+    #[test]
+    fn the_tick_wakes_the_long_polls_only_when_something_changed() {
+        let s = state_with(Arc::new(NoProcCtl));
+        s.set_paused(true);
+        s.acquire(request(None));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let woken = |s: &Shared| {
+            rt.block_on(async {
+                let n = s.notify.notified();
+                tokio::pin!(n);
+                n.as_mut().enable();
+                s.tick();
+                tokio::time::timeout(std::time::Duration::from_millis(50), n)
+                    .await
+                    .is_ok()
+            })
+        };
+        assert!(!woken(&s), "paused, nothing changed");
+        s.lock().sched.paused = false;
+        assert!(woken(&s), "the tick granted the waiting job");
+        assert!(!woken(&s), "nothing changed again");
     }
 }

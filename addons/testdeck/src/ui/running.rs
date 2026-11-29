@@ -9,6 +9,9 @@ use egui::{Align, Layout, RichText, Ui};
 use std::collections::HashMap;
 use theme::{AMBER, ORANGE, TEXT2, TEXT3};
 
+/// The most workers `jt.sh` passes to jest (`TEAM_JT_MAX_WORKERS`, default 8); the broker may grant more.
+const JEST_WORKER_CAP: u32 = 8;
+
 pub(crate) fn show(
     ui: &mut Ui,
     snap: &Snapshot,
@@ -53,43 +56,28 @@ fn card(
                     );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let mut w = format!(
-                    "{} worker{}",
-                    r.workers,
-                    if r.workers == 1 { "" } else { "s" }
-                );
+                // jt.sh never starts jest with more than JEST_WORKER_CAP workers, whatever the broker granted.
+                let workers = r.workers.min(JEST_WORKER_CAP);
+                let w = format!("{workers} worker{}", if workers == 1 { "" } else { "s" });
+                let text = theme::mono(format!("{} \u{B7} {}", fmt_dur(r.elapsed), w)).color(TEXT2);
+                let label = ui.label(text);
                 if r.cpu_mask != 0 {
-                    // The worker count is fixed when the job starts; the cores shrink and grow as other jobs come and go.
-                    w.push_str(&format!(
-                        " \u{B7} {} cores ({})",
+                    // The cores shrink and grow as other jobs come and go.
+                    label.on_hover_text(format!(
+                        "Locked to {} cores ({})",
                         r.cpu_mask.count_ones(),
                         core_ranges(r.cpu_mask)
                     ));
                 }
-                ui.label(theme::mono(format!("{} \u{B7} {}", fmt_dur(r.elapsed), w)).color(TEXT2));
             });
         });
         command_label(ui, &r.command, ui.available_width());
-        match bar.frac {
-            Some(f) => {
-                theme::bar(ui, Some(f), color, 6.0);
-            }
-            None => {
-                ui.horizontal(|ui| {
-                    theme::spinner(ui, ui.style().spacing.interact_size.y);
-                    ui.label(theme::mono(&bar.detail));
-                    ui.label(
-                        RichText::new("no suite count or history average yet")
-                            .size(11.0)
-                            .color(TEXT3),
-                    );
-                });
-            }
+        if let Some(f) = bar.frac {
+            theme::bar(ui, Some(f), color, 6.0);
         }
         ui.horizontal(|ui| {
-            if bar.frac.is_some() {
-                ui.label(theme::mono(&bar.detail));
-            }
+            // Without a bar the detail is the elapsed time ("running 4m 10s"); no spinner, it redraws the page 10 times a second.
+            ui.label(theme::mono(&bar.detail));
             if let Some(p) = p.filter(|p| !p.failing.is_empty()) {
                 failures(ui, p);
             }
@@ -97,7 +85,7 @@ fn card(
         ui.horizontal(|ui| {
             if let Some(l) = r.load {
                 ui.label(
-                    theme::mono(format!("CPU {:.0}%", l.cpu))
+                    theme::mono(format!("CPU {:.1} cores", l.cpu))
                         .size(11.0)
                         .color(TEXT3),
                 );

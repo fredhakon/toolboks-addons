@@ -18,22 +18,9 @@ pub struct Managed {
     pub content: &'static str,
 }
 
-pub const MANAGED: [Managed; 6] = [
-    Managed {
-        name: "slots.sh",
-        hook: false,
-        content: include_str!("../gate/slots.sh"),
-    },
-    Managed {
-        name: "jt.sh",
-        hook: false,
-        content: include_str!("../gate/jt.sh"),
-    },
-    Managed {
-        name: "heavy.sh",
-        hook: false,
-        content: include_str!("../gate/heavy.sh"),
-    },
+/// Only the files Testdeck owns. `jt.sh`, `slots.sh` and `heavy.sh` belong to the claude-team-setup repository and
+/// move faster than this add-on: installing embedded copies would roll them back.
+pub const MANAGED: [Managed; 3] = [
     Managed {
         name: "testdeck-client.sh",
         hook: false,
@@ -319,7 +306,7 @@ fn replace(path: &Path, text: &str, stamp: &str) -> Result<Change, String> {
 }
 
 /// Running bash scripts may be sourcing the target, so never write it in place.
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = sibling(path, ".new");
     std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())

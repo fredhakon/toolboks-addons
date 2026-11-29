@@ -182,7 +182,9 @@ pub(crate) fn show(
 
 /// The block label: dark ink over the filled part of the bar, light text over the rest.
 fn label(p: &egui::Painter, b: Rect, fill: Rect, text: &str, kind_color: Color32) {
-    let font = FontId::new(12.0, FontFamily::Name("semibold".into()));
+    // Not FontFamily::Name("semibold"): the add-on process registers only Proportional and Monospace, and an unknown
+    // family draws every glyph as a box.
+    let font = FontId::new(12.0, FontFamily::Proportional);
     let pos = egui::pos2(b.left() + 8.0, b.center().y);
     p.with_clip_rect(fill)
         .text(pos, Align2::LEFT_CENTER, text, font.clone(), INK);

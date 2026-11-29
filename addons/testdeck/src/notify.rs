@@ -17,6 +17,10 @@ static TX: OnceLock<Sender<(String, String)>> = OnceLock::new();
 
 /// Queues a toast and returns at once. The outcome goes to stderr (the `--headless` log).
 pub fn toast(title: &str, body: &str) {
+    // Tests drive the guards that toast; they must not show real toasts on the developer's desktop.
+    if cfg!(test) {
+        return;
+    }
     let tx = TX.get_or_init(|| {
         let (tx, rx) = channel::<(String, String)>();
         std::thread::spawn(move || {

@@ -779,7 +779,7 @@ impl AppState {
     /// RAM guard: ends a `requeue_ok` job as requeued and kills only its descendants; the client shell survives,
     /// sees "requeue" on its next heartbeat and asks again with `requeue_of`.
     /// Returns false, and leaves the ticket running, when it has no native work to stop (e.g. a `--rdb` run still
-    /// waiting for a lane): requeueing it would free no RAM and leave its client running without a slot.
+    /// waiting for a lane): requeueing it would free no RAM and leave its client running without a turn.
     pub fn requeue(&self, t: Ticket) -> bool {
         let now = self.now();
         // Mark first, kill second: the client sees jest die and asks at once, and that heartbeat must already

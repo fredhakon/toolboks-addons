@@ -373,8 +373,12 @@ impl TestdeckApp {
             }
             if snap.foreign_busy > 0 {
                 ui.label(
-                    RichText::new(format!("{} job(s) of old scripts run", snap.foreign_busy))
-                        .color(TEXT2),
+                    RichText::new(if snap.foreign_busy >= crate::mirror::FOREIGN_EXCL_WEIGHT {
+                        "An old script holds the whole PC".to_string()
+                    } else {
+                        format!("{} job(s) of old scripts run", snap.foreign_busy)
+                    })
+                    .color(TEXT2),
                 );
             }
         });

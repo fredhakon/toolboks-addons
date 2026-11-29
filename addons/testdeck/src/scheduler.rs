@@ -89,11 +89,11 @@ pub struct Running {
     pub workers: u32,
     pub granted_at: Secs,
     pub last_heartbeat: Secs,
-    /// The process tree was set to BELOW_NORMAL (user mode) and must be restored when user mode ends.
+    /// The job was limited to BELOW_NORMAL priority (user mode).
     pub below_normal: bool,
-    /// No new PASS/FAIL line in the jest log for `stall_minutes` (set by the guard each tick).
+    /// Almost no CPU use and no log output for `stall_minutes` (set by the guard each tick).
     pub stalled: bool,
-    /// CPU cores the process tree is locked to (bit n = core n); 0 = not locked.
+    /// CPU cores the job object is limited to (bit n = core n); 0 = no limit.
     pub cpu_mask: u64,
 }
 
@@ -144,7 +144,7 @@ pub fn worker_budget(cfg: &Config, cores: u32) -> u32 {
 
 /// Jobs that share the worker budget: everything but type checks (one core each, own lane) and the gate (alone).
 /// A job granted beside others gets this many times its fair share of workers (at most the budget). Free RAM still
-/// caps each grant; `state::assign_cores` keeps the jobs to their share of the cores while they run together.
+/// caps each grant; the jobs share one core mask (`state.rs`), so Windows balances them.
 const SPLIT_OVERSUB: u32 = 2;
 
 /// Cores the PC leaves idle by the 10 s CPU average, minus core 0, which stays free for Windows and the UI.
@@ -263,8 +263,8 @@ impl Scheduler {
     /// Workers for the head of the queue, of `kind`, called before it leaves the queue. jest cannot change its worker
     /// count once started, so the split is decided here: the gate, or a job alone with nothing waiting behind it, gets
     /// the whole budget; otherwise the budget is split evenly between the jobs that run or will run beside it (at most
-    /// `slots`), times `SPLIT_OVERSUB`: the count is fixed for the life of the job but its cores are not, so a job
-    /// that started beside others can use the whole PC once they end (`state::assign_cores`). In user mode the count
+    /// `slots`), times `SPLIT_OVERSUB`: the count is fixed for the life of the job but its cores are not (every job
+    /// may use every core but 0 and 1). In user mode the count
     /// follows the measured idle cores (core 0 stays free), at least `workers_user_mode`. Free RAM caps the count.
     fn workers_for(&self, cfg: &Config, env: &Env, kind: Kind) -> u32 {
         if kind == Kind::Tsc {
@@ -438,6 +438,12 @@ impl Scheduler {
         q.req.kind == Kind::Gate && env.gate_ask && !self.gate_allowed.contains(&q.ticket)
     }
 
+    /// Tests that need several grants at once: the next load-based grant needs no spacing.
+    #[cfg(test)]
+    pub fn forget_grant_time(&mut self) {
+        self.last_load_grant = None;
+    }
+
     /// Gate ask "Allow": the queued gate may start.
     pub fn allow_gate(&mut self, t: Ticket) -> bool {
         if self.index(t).is_none() {
@@ -502,7 +508,7 @@ impl Scheduler {
         self.end(t, now, exit_code, EndReason::Released)
     }
 
-    /// Ends a running ticket as killed; the caller kills the process tree.
+    /// Ends a running ticket as killed; the caller kills its processes.
     pub fn kill(&mut self, t: Ticket, now: Secs) -> Option<Finished> {
         self.end(t, now, None, EndReason::Killed)
     }

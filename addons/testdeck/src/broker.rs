@@ -98,6 +98,8 @@ struct AcquireBody {
     #[serde(default)]
     priority: i32,
     log_glob: Option<String>,
+    /// The exact path of the job's log; wins over `log_glob`.
+    log_path: Option<String>,
     shell_pid: Option<u32>,
     win_pid: Option<u32>,
     #[serde(default)]
@@ -117,7 +119,7 @@ async fn acquire(State(s): State<Shared>, Json(b): Json<AcquireBody>) -> Respons
                 command: b.command,
                 requester: b.requester,
                 priority: b.priority,
-                log_glob: b.log_glob,
+                log_glob: b.log_path.or(b.log_glob),
                 shell_pid: b.shell_pid,
                 win_pid: b.win_pid,
                 requeue_ok: b.requeue_ok,
@@ -170,10 +172,11 @@ struct StartedBody {
     ticket: Ticket,
     pid: Option<u32>,
     log_glob: Option<String>,
+    log_path: Option<String>,
 }
 
 async fn started(State(s): State<Shared>, Json(b): Json<StartedBody>) -> Response {
-    ok(s.started(b.ticket, b.pid, b.log_glob))
+    ok(s.started(b.ticket, b.pid, b.log_path.or(b.log_glob)))
 }
 
 #[derive(Deserialize)]
@@ -353,8 +356,63 @@ pub fn resolve_glob(pattern: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::state::{AppState, Deps};
+    use crate::state::{AppState, Deps, Shared};
     use std::io::{Read, Write};
+
+    /// A JSON POST; returns the whole response.
+    fn post_json(port: u16, path: &str, body: &str) -> String {
+        let mut s = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let len = body.len();
+        write!(
+            s,
+            "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}"
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_exact_log_path_is_optional_and_wins_over_the_pattern() {
+        // A scratch mirror dir: the default one is the machine-wide slot dir.
+        let config = Config {
+            mirror_dir: std::env::temp_dir()
+                .join(format!("td-broker-test-{}", std::process::id()))
+                .to_string_lossy()
+                .into_owned(),
+            ..Config::default()
+        };
+        let shared = AppState::new(config, None, Deps::fake());
+        let (port, _stop) = bind(&shared, 0).await.unwrap();
+        let s = shared.clone();
+        tokio::task::spawn_blocking(move || {
+            let log = |s: &Shared| s.lock().sched.running[0].req.log_glob.clone();
+            // An old client's body.
+            let old = r#"{"kind":"jest","log_glob":"jt-1-*"}"#;
+            let r = post_json(port, "/acquire", old);
+            assert!(r.contains(r#""status":"granted""#), "{r}");
+            assert_eq!(log(&s).as_deref(), Some("jt-1-*"));
+            let t = s.lock().sched.running[0].ticket;
+            let body =
+                format!(r#"{{"ticket":{t},"log_glob":"jt-2-*","log_path":"C:/a/jest.log"}}"#);
+            assert!(post_json(port, "/started", &body).contains("200 OK"));
+            assert_eq!(log(&s).as_deref(), Some("C:/a/jest.log"));
+            let body = format!(r#"{{"ticket":{t}}}"#);
+            assert!(post_json(port, "/started", &body).contains("200 OK"));
+            assert_eq!(log(&s).as_deref(), Some("C:/a/jest.log"), "kept");
+            s.release(t, None);
+            s.lock().sched.forget_grant_time();
+            post_json(
+                port,
+                "/acquire",
+                r#"{"kind":"jest","log_path":"C:/b/jest.log"}"#,
+            );
+            assert_eq!(log(&s).as_deref(), Some("C:/b/jest.log"));
+        })
+        .await
+        .unwrap();
+    }
 
     /// One raw HTTP request to the broker; returns the status line.
     fn http(port: u16, method: &str, path: &str, content_type: Option<&str>) -> String {

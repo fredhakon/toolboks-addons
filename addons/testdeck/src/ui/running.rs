@@ -1,10 +1,10 @@
 //! Running jobs: one card each with requester, kind, command, elapsed, workers, a progress bar for every kind of job,
-//! failures as they appear and a confirmed Kill.
+//! failures as they appear and a confirmed Kill. Under them, one row per leftover of an ended job.
 use super::{command_label, fmt_dur, job_bar, short_path, theme, RunRow, Snapshot};
 use crate::history::kind_str;
 use crate::progress::JobProgress;
 use crate::scheduler::Ticket;
-use crate::state::Shared;
+use crate::state::{Leftover, Shared};
 use egui::{Align, Layout, RichText, Ui};
 use std::collections::HashMap;
 use theme::{AMBER, ORANGE, TEXT2, TEXT3};
@@ -21,7 +21,6 @@ pub(crate) fn show(
 ) {
     if snap.running.is_empty() {
         ui.label(RichText::new("Nothing is running.").color(TEXT3));
-        return;
     }
     for pair in snap.running.chunks(2) {
         ui.columns(2, |cols| {
@@ -31,6 +30,39 @@ pub(crate) fn show(
         });
         ui.add_space(-4.0);
     }
+    for l in &snap.leftovers {
+        leftover(ui, l, shared);
+    }
+}
+
+fn leftover(ui: &mut Ui, l: &Leftover, shared: &Shared) {
+    ui.horizontal(|ui| {
+        let many = if l.processes == 1 { "" } else { "es" };
+        let shell = if l.client_alive {
+            ", its shell still runs"
+        } else {
+            ""
+        };
+        let text = format!(
+            "Left over from #{} {}: {} process{many}, {}{shell}",
+            l.ticket,
+            l.requester,
+            l.processes,
+            fmt_mb(l.ram_mb)
+        );
+        ui.label(RichText::new(text).color(AMBER))
+            .on_hover_text(&l.command);
+        let b = theme::small_button(ui, RichText::new("Kill").color(ORANGE))
+            .on_hover_text("Ends every process still running from this job");
+        if theme::clicked(ui, &b, ("leftover-kill", l.ticket)) {
+            shared.kill_leftover(l.ticket);
+        }
+        let b = theme::small_button(ui, "Ignore")
+            .on_hover_text("Leaves them running and removes this row");
+        if theme::clicked(ui, &b, ("leftover-ignore", l.ticket)) {
+            shared.ignore_leftover(l.ticket);
+        }
+    });
 }
 
 fn card(
@@ -52,7 +84,7 @@ fn card(
             if r.stalled {
                 ui.label(RichText::new("stalled").size(12.0).color(AMBER))
                     .on_hover_text(
-                        "No new PASS/FAIL line in the jest log for the stall time (Settings)",
+                        "Almost no CPU use and no log output for the stall time (Settings)",
                     );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -62,9 +94,8 @@ fn card(
                 let text = theme::mono(format!("{} \u{B7} {}", fmt_dur(r.elapsed), w)).color(TEXT2);
                 let label = ui.label(text);
                 if r.cpu_mask != 0 {
-                    // The cores shrink and grow as other jobs come and go.
                     label.on_hover_text(format!(
-                        "Locked to {} cores ({})",
+                        "Limited to {} cores ({})",
                         r.cpu_mask.count_ones(),
                         core_ranges(r.cpu_mask)
                     ));
@@ -144,12 +175,12 @@ fn kill(ui: &mut Ui, r: &RunRow, kill_pending: &mut Option<Ticket>, shared: &Sha
     } else if r.stalled {
         // A stalled job gets a one-click kill: the guard already asked by toast.
         let b = theme::small_button(ui, RichText::new("Kill stalled").color(ORANGE))
-            .on_hover_text("Ends the whole process tree now");
+            .on_hover_text("Ends every process of this job now");
         if theme::clicked(ui, &b, ("kill-stalled", r.ticket)) {
             shared.kill(r.ticket);
         }
     } else {
-        let b = theme::small_button(ui, "Kill").on_hover_text("Ends the whole process tree");
+        let b = theme::small_button(ui, "Kill").on_hover_text("Ends every process of this job");
         if theme::clicked(ui, &b, ("kill", r.ticket)) {
             *kill_pending = Some(r.ticket);
         }

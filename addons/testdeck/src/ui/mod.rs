@@ -17,12 +17,12 @@ mod timeline;
 
 use crate::config::Config;
 use crate::history::{History, JobRow};
-use crate::progress::{JobProgress, Tracker};
+use crate::progress::JobProgress;
 use crate::scheduler::{Kind, Ticket};
-use crate::state::{JobLoad, LoadPoint, Shared};
+use crate::state::{JobLoad, Leftover, LoadPoint, Shared};
 use egui::{Align, RichText};
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use theme::{AMBER, TEXT2, TEXT3};
 
@@ -34,7 +34,6 @@ pub(crate) struct RunRow {
     pub kind: Kind,
     pub requester: String,
     pub command: String,
-    pub log_glob: Option<String>,
     pub workers: u32,
     pub elapsed: f64,
     pub load: Option<JobLoad>,
@@ -64,6 +63,9 @@ pub(crate) struct Snapshot {
     pub now_unix: f64,
     pub running: Vec<RunRow>,
     pub queue: Vec<QueueRow>,
+    /// Suite progress of the running jest jobs.
+    pub progress: HashMap<Ticket, JobProgress>,
+    pub leftovers: Vec<Leftover>,
     pub slots: u32,
     pub paused: bool,
     /// Manual toggle or auto-detected.
@@ -81,11 +83,10 @@ pub(crate) struct Snapshot {
     pub gate_asking: Option<(Ticket, String)>,
 }
 
-/// What the pages need: the core, the history and the jest log tracker.
+/// What the pages need: the core and the history.
 pub(crate) struct Hub {
     pub shared: Shared,
     pub history: Arc<History>,
-    progress: Mutex<Polled>,
 }
 
 impl Hub {
@@ -103,7 +104,6 @@ impl Hub {
                 kind: r.req.kind,
                 requester: r.req.requester.clone(),
                 command: r.req.command.clone(),
-                log_glob: r.req.log_glob.clone(),
                 workers: r.workers,
                 elapsed: (now - r.granted_at).max(0.0),
                 load: c.load.per_ticket.get(&r.ticket).copied(),
@@ -159,6 +159,8 @@ impl Hub {
             now_unix: shared.to_unix(now),
             running,
             queue,
+            progress: c.progress.clone(),
+            leftovers: c.leftovers().cloned().collect(),
             slots: c.slot_limit(),
             paused: c.sched.paused,
             user_mode: c.user_mode(),
@@ -174,46 +176,6 @@ impl Hub {
             gate_asking,
         }
     }
-
-    /// Suite progress of the running jest jobs (reads only the new part of each log). The logs are polled at most
-    /// once a second: a poll lists the log folder (all of %TEMP%) per job, and a frame can come many times a second.
-    pub fn progress(&self, snap: &Snapshot) -> HashMap<Ticket, JobProgress> {
-        let mut p = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-        let jest: HashSet<Ticket> = snap
-            .running
-            .iter()
-            .filter(|r| r.kind == Kind::Jest)
-            .map(|r| r.ticket)
-            .collect();
-        let fresh = p.at.is_some_and(|t| t.elapsed() < Polled::EVERY)
-            && p.last.len() == jest.len()
-            && jest.iter().all(|t| p.last.contains_key(t));
-        if !fresh {
-            let Polled { tracker, last, at } = &mut *p;
-            last.clear();
-            for r in snap.running.iter().filter(|r| r.kind == Kind::Jest) {
-                last.insert(
-                    r.ticket,
-                    tracker.poll(r.ticket, r.log_glob.as_deref(), &r.command, &self.history),
-                );
-            }
-            tracker.retain(&snap.running.iter().map(|r| r.ticket).collect());
-            *at = Some(Instant::now());
-        }
-        p.last.clone()
-    }
-}
-
-/// The jest log tracker and its last result.
-#[derive(Default)]
-struct Polled {
-    tracker: Tracker,
-    last: HashMap<Ticket, JobProgress>,
-    at: Option<Instant>,
-}
-
-impl Polled {
-    const EVERY: Duration = Duration::from_secs(1);
 }
 
 /// The progress of one running job, the same for the card and the timeline block.
@@ -302,11 +264,7 @@ pub struct TestdeckApp {
 impl TestdeckApp {
     pub fn new(shared: Shared, history: Arc<History>) -> Self {
         Self {
-            hub: Arc::new(Hub {
-                shared,
-                history,
-                progress: Mutex::default(),
-            }),
+            hub: Arc::new(Hub { shared, history }),
             go_to: None,
             kill_pending: None,
             recent: Recent::default(),
@@ -329,8 +287,8 @@ impl TestdeckApp {
     pub fn show(&mut self, ui: &mut egui::Ui, page: usize, broker_error: Option<&str>) {
         ui.ctx().request_repaint_after(Duration::from_secs(1));
         let hub = Arc::clone(&self.hub);
-        let snap = hub.snapshot();
-        let progress = hub.progress(&snap);
+        let mut snap = hub.snapshot();
+        let progress = std::mem::take(&mut snap.progress);
         self.recent.refresh(&hub.history);
         self.agents.refresh(&self.recent.rows, snap.now_unix);
 

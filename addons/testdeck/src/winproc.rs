@@ -1,27 +1,30 @@
-//! Real `ProcCtl` on Win32: liveness by Windows pid, BELOW_NORMAL/NORMAL priority and a CPU core lock on a process tree, and
-//! `taskkill /T /F` plus the ticket's job object for killing a tree.
-//!
-//! A ticket's process set is its Windows job object (see `job_pids`) plus the parent-pid walk. The walk alone loses
-//! processes whose parent exited (the msys wrapper between `jt.sh` and `npx jest` does), the job does not.
-use crate::state::ProcCtl;
-use std::collections::HashMap;
+//! Real `ProcCtl` on Win32. A ticket's processes are the members of its Windows job object: `track` puts the client
+//! shell into it at the grant, and everything the shell spawns afterwards is born inside it, even when its parent
+//! exits. The job carries the affinity mask and priority class as limits, reports the CPU time of the whole tree and
+//! terminates it in one call. The jobs never get kill-on-close: nothing in them dies when Testdeck exits.
+//! shortcut: processes a root spawned before `track` are not members. `track` runs at the grant, before the client
+//! knows it was granted, so only a client that registers late (`/started` with a new pid) has such processes.
+use crate::scheduler::Ticket;
+use crate::state::{ProcCtl, Usage};
+use std::collections::{BTreeMap, HashMap};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
-use windows::core::PWSTR;
+use std::sync::{Mutex, MutexGuard};
+use windows::core::{BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, FILETIME, HANDLE};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList,
-    QueryInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+    JobObjectBasicAccountingInformation, JobObjectBasicLimitInformation,
+    JobObjectBasicProcessIdList, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_AFFINITY,
+    JOB_OBJECT_LIMIT_PRIORITY_CLASS,
 };
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, SetPriorityClass,
-    SetProcessAffinityMask, BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
-    PROCESS_TERMINATE,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+    BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
 };
 
 const STILL_ACTIVE: u32 = 259;
@@ -46,61 +49,177 @@ impl ProcCtl for WinProc {
         }
     }
 
-    fn track(&self, win_pid: u32) {
+    fn track(&self, t: Ticket, win_pid: u32) {
+        let mut g = jobs();
+        let known = g.get(&t).map(|e| (e.root, e.job));
+        // The same root again is never recorded or assigned twice: its pid may belong to another process by now.
+        if known.is_some_and(|(root, _)| root == win_pid) {
+            return;
+        }
         record_start(win_pid);
-        job_pids(win_pid);
+        let mut job = known.and_then(|(_, job)| job);
+        let inside = match job {
+            Some(h) => assign(handle(h), win_pid),
+            None => {
+                job = new_job(win_pid).map(|h| h.0 as usize);
+                job.is_some()
+            }
+        };
+        g.insert(
+            t,
+            Entry {
+                job,
+                root: win_pid,
+                inside,
+            },
+        );
     }
 
-    fn forget_except(&self, running: &[u32]) {
-        forget_jobs_except(running);
+    fn hand_over(&self, from: Ticket, to: Ticket, win_pid: u32) -> bool {
+        let mut g = jobs();
+        // Never over a job `to` already has: that handle and its members would be lost.
+        let same = !g.contains_key(&to)
+            && g.get(&from).is_some_and(|e| e.root == win_pid && e.inside)
+            && same_process(win_pid);
+        if same {
+            if let Some(e) = g.remove(&from) {
+                g.insert(to, e);
+            }
+        }
+        same
     }
 
-    fn set_tree_priority(&self, win_pid: u32, below_normal: bool) {
+    fn limit(&self, t: Ticket, affinity: u64, below_normal: bool) -> bool {
+        let g = jobs();
+        let Some(job) = g.get(&t).and_then(|e| e.job) else {
+            return false;
+        };
         let class = if below_normal {
             BELOW_NORMAL_PRIORITY_CLASS
         } else {
             NORMAL_PRIORITY_CLASS
         };
-        for pid in tree(win_pid, &snapshot()) {
+        // Dropping a limit leaves the members as they are. So first set both (every core and NORMAL when unwanted),
+        // which reaches every member, then keep only the limits that are wanted.
+        let every = u64::MAX >> (64 - crate::config::threads().clamp(1, 64));
+        let both = JOB_OBJECT_LIMIT_AFFINITY | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+        let mut keep = JOB_OBJECT_LIMIT(0);
+        if affinity != 0 {
+            keep |= JOB_OBJECT_LIMIT_AFFINITY;
+        }
+        if below_normal {
+            keep |= JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+        }
+        let mask = if affinity != 0 { affinity } else { every };
+        [both, keep].into_iter().all(|flags| {
+            let info = JOBOBJECT_BASIC_LIMIT_INFORMATION {
+                LimitFlags: flags,
+                Affinity: mask as usize,
+                PriorityClass: class.0,
+                ..Default::default()
+            };
             unsafe {
-                if let Ok(h) = OpenProcess(PROCESS_SET_INFORMATION, false, pid) {
-                    let _ = SetPriorityClass(h, class);
-                    let _ = CloseHandle(h);
-                }
+                SetInformationJobObject(
+                    handle(job),
+                    JobObjectBasicLimitInformation,
+                    std::ptr::addr_of!(info) as *const core::ffi::c_void,
+                    std::mem::size_of_val(&info) as u32,
+                )
+                .is_ok()
+            }
+        })
+    }
+
+    fn usage(&self, t: Ticket) -> Option<Usage> {
+        let g = jobs();
+        let job = handle(g.get(&t)?.job?);
+        let mut acc = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        unsafe {
+            QueryInformationJobObject(
+                Some(job),
+                JobObjectBasicAccountingInformation,
+                std::ptr::addr_of_mut!(acc) as *mut core::ffi::c_void,
+                std::mem::size_of_val(&acc) as u32,
+                None,
+            )
+            .ok()?;
+        }
+        let mut usage = Usage {
+            // 100 ns units.
+            cpu_secs: (acc.TotalUserTime + acc.TotalKernelTime) as f64 / 1e7,
+            processes: acc.ActiveProcesses,
+            ..Default::default()
+        };
+        for pid in job_members(job) {
+            usage.ram_bytes += working_set(pid);
+            usage.native |= image_path(pid).is_some_and(|p| !is_shell(&p));
+        }
+        Some(usage)
+    }
+
+    fn members(&self, t: Ticket) -> Vec<u32> {
+        jobs()
+            .get(&t)
+            .and_then(|e| e.job)
+            .map(|h| job_members(handle(h)))
+            .unwrap_or_default()
+    }
+
+    fn client_alive(&self, t: Ticket) -> bool {
+        let root = jobs().get(&t).map(|e| e.root);
+        root.is_some_and(|p| same_process(p) && self.is_alive(p))
+    }
+
+    fn kill(&self, t: Ticket) {
+        // The job holds the process objects, not pids, so terminating it can never hit a process that got a pid later.
+        self.end_job(t);
+        let root = jobs().get(&t).filter(|e| !e.inside).map(|e| e.root);
+        // A root that could not be put in a job: taskkill by pid (checked against its recorded start).
+        if let Some(pid) = root {
+            self.kill_pid_tree(pid);
+        }
+    }
+
+    fn end_job(&self, t: Ticket) {
+        let g = jobs();
+        if let Some(h) = g.get(&t).and_then(|e| e.job) {
+            unsafe {
+                let _ = TerminateJobObject(handle(h), 1);
             }
         }
     }
 
-    fn set_tree_affinity(&self, win_pid: u32, mask: u64) {
-        for pid in tree(win_pid, &snapshot()) {
+    fn kill_descendants(&self, t: Ticket) -> usize {
+        // Only the native work dies (node, npx, cmd wrappers). Git Bash processes are spared: the client shell, its
+        // heartbeat loop and, on the --rdb path, rdb-lock.sh and the nested jt.sh, which then see jest exit, ask
+        // td_requeue_pending and release their locks normally.
+        let g = jobs();
+        let Some((job, root)) = g.get(&t).and_then(|e| Some((handle(e.job?), e.root))) else {
+            return 0;
+        };
+        job_members(job)
+            .into_iter()
+            .filter(|&pid| pid != root && terminate_member(job, pid))
+            .count()
+    }
+
+    fn forget(&self, t: Ticket) {
+        let mut g = jobs();
+        let Some(e) = g.remove(&t) else { return };
+        if let Some(h) = e.job {
             unsafe {
-                if let Ok(h) = OpenProcess(PROCESS_SET_INFORMATION, false, pid) {
-                    let _ = SetProcessAffinityMask(h, mask as usize);
-                    let _ = CloseHandle(h);
-                }
+                let _ = CloseHandle(handle(h));
+            }
+        }
+        if !g.values().any(|o| o.root == e.root) {
+            if let Some(m) = STARTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                m.remove(&e.root);
             }
         }
     }
 
-    fn kill_tree(&self, win_pid: u32) {
-        // The job holds the processes whose parent already exited, which taskkill /T cannot reach. It holds the
-        // process objects, not the pid, so it can never hit a process that got the pid later: when it exists it is
-        // the whole kill.
-        let job = JOBS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-            .and_then(|j| j.remove(&win_pid));
-        if let Some(h) = job {
-            unsafe {
-                let h = HANDLE(h as *mut core::ffi::c_void);
-                let _ = TerminateJobObject(h, 1);
-                let _ = CloseHandle(h);
-            }
-            return;
-        }
-        // No job (an old client, or a root that could not be put in one): taskkill by pid, but only while the pid is
-        // still the process recorded at track time. Windows reuses pids quickly.
+    fn kill_pid_tree(&self, win_pid: u32) {
+        // Only while the pid is still the process recorded for it (if any). Windows reuses pids quickly.
         if !same_process(win_pid) {
             return;
         }
@@ -112,48 +231,6 @@ impl ProcCtl for WinProc {
             .stderr(Stdio::null())
             .status();
     }
-
-    fn kill_descendants(&self, win_pid: u32) -> usize {
-        // Only the native work dies (node, npx, cmd wrappers, each with its tree). Git Bash processes are walked
-        // through but spared: the client shell, its heartbeat loop and, on the --rdb path, rdb-lock.sh and the
-        // nested jt.sh, which then see jest exit, ask td_requeue_pending and release their locks normally.
-        if !same_process(win_pid) {
-            return 0;
-        }
-        let procs = snapshot_named();
-        // Job members whose parent is gone or outside the job hang under nothing the walk can see: treat them as
-        // children of the root.
-        let members = job_pids(win_pid);
-        let detached: Vec<u32> = procs
-            .iter()
-            .filter(|(pid, ppid, _)| {
-                members.contains(pid)
-                    && *pid != win_pid
-                    && !members.contains(ppid)
-                    && *ppid != win_pid
-            })
-            .map(|(pid, _, _)| *pid)
-            .collect();
-        let mut seen = vec![win_pid];
-        let mut walk = vec![win_pid];
-        let mut killed = 0;
-        while let Some(parent) = walk.pop() {
-            for (pid, ppid, name) in &procs {
-                let child = *ppid == parent || (parent == win_pid && detached.contains(pid));
-                if !child || *pid == 0 || seen.contains(pid) {
-                    continue;
-                }
-                seen.push(*pid);
-                if is_msys(*pid, name) {
-                    walk.push(*pid);
-                } else {
-                    self.kill_tree(*pid);
-                    killed += 1;
-                }
-            }
-        }
-        killed
-    }
 }
 
 /// Local wall-clock time as minutes after midnight (the night window).
@@ -162,74 +239,80 @@ pub fn local_minutes() -> u32 {
     u32::from(t.wHour) * 60 + u32::from(t.wMinute)
 }
 
-/// (pid, parent pid) of every process on the machine, from a Toolhelp snapshot.
-fn snapshot() -> Vec<(u32, u32)> {
-    snapshot_named()
-        .into_iter()
-        .map(|(pid, ppid, _)| (pid, ppid))
-        .collect()
-}
-
-/// (pid, parent pid, lowercase exe name) of every process on the machine.
-fn snapshot_named() -> Vec<(u32, u32, String)> {
-    let mut out = Vec::new();
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return out;
-        };
-        let mut e = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut more = Process32FirstW(snap, &mut e).is_ok();
-        while more {
-            let len = e
-                .szExeFile
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(e.szExeFile.len());
-            let name = String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase();
-            out.push((e.th32ProcessID, e.th32ParentProcessID, name));
-            more = Process32NextW(snap, &mut e).is_ok();
-        }
-        let _ = CloseHandle(snap);
-    }
-    out
-}
-
-/// Git Bash (MSYS) processes: the shells and tools of the bash client, or any exe under a `usr\bin` dir.
-fn is_msys(pid: u32, name: &str) -> bool {
-    const NAMES: [&str; 6] = [
+/// A process of the Git Bash client (or its console host), as opposed to the native work of a job: by exe name, or
+/// any exe under a `usr\bin` dir.
+fn is_shell(path: &str) -> bool {
+    const NAMES: [&str; 7] = [
         "bash.exe",
         "sh.exe",
         "dash.exe",
         "sleep.exe",
         "curl.exe",
         "cat.exe",
+        "conhost.exe",
     ];
-    NAMES.contains(&name)
-        || image_path(pid).is_some_and(|p| {
-            let dir = p.to_lowercase().replace('/', "\\");
-            dir.rsplit_once('\\')
-                .is_some_and(|(d, _)| d.ends_with("\\usr\\bin"))
-        })
+    let path = path.to_lowercase().replace('/', "\\");
+    path.rsplit_once('\\')
+        .is_some_and(|(dir, name)| NAMES.contains(&name) || dir.ends_with("\\usr\\bin"))
 }
 
 fn image_path(pid: u32) -> Option<String> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let r =
-            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let r = image_of(h);
         let _ = CloseHandle(h);
-        r.ok()?;
-        Some(String::from_utf16_lossy(&buf[..len as usize]))
+        r
+    }
+}
+
+unsafe fn image_of(h: HANDLE) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+            .ok()?;
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// Working set in bytes; 0 when the process cannot be read.
+fn working_set(pid: u32) -> u64 {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return 0;
+        };
+        let mut m = PROCESS_MEMORY_COUNTERS::default();
+        let size = std::mem::size_of_val(&m) as u32;
+        let ok = GetProcessMemoryInfo(h, &mut m, size).is_ok();
+        let _ = CloseHandle(h);
+        if ok {
+            m.WorkingSetSize as u64
+        } else {
+            0
+        }
+    }
+}
+
+/// Terminates `pid` if it is a native process of `job`. The check runs on the opened handle, so a pid reused since
+/// the member list was read is never hit.
+fn terminate_member(job: HANDLE, pid: u32) -> bool {
+    unsafe {
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
+        let Ok(h) = OpenProcess(access, false, pid) else {
+            return false;
+        };
+        let mut inside = BOOL(0);
+        let hit = IsProcessInJob(h, Some(job), &mut inside).is_ok()
+            && inside.as_bool()
+            && image_of(h).is_some_and(|p| !is_shell(&p))
+            && TerminateProcess(h, 1).is_ok();
+        let _ = CloseHandle(h);
+        hit
     }
 }
 
 /// Creation time (FILETIME ticks) of each tracked root, recorded by `track`. 0 means it could not be read. A pid
-/// whose creation time differs now belongs to another process: it is neither killed nor adopted into a tree.
+/// whose creation time differs now belongs to another process: it is neither killed nor taken as the same client.
 static STARTS: Mutex<Option<HashMap<u32, u64>>> = Mutex::new(None);
 
 fn process_start(pid: u32) -> Option<u64> {
@@ -257,8 +340,8 @@ fn record_start(pid: u32) {
         .insert(pid, t);
 }
 
-/// False when `pid` was recorded and is now another process or gone. A pid that was never recorded (a child found by
-/// a snapshot, a test) counts as the same.
+/// False when `pid` was recorded and is now another process or gone. A pid that was never recorded (an orphan found
+/// by a scan, a test) counts as the same.
 fn same_process(pid: u32) -> bool {
     let recorded = STARTS
         .lock()
@@ -268,56 +351,47 @@ fn same_process(pid: u32) -> bool {
     recorded.is_none_or(|t| process_start(pid) == Some(t))
 }
 
-/// Job object per running ticket root, as raw handle values (a `HANDLE` is not `Send`). Never kill-on-close: the
-/// job only lists and, in `kill_tree`, terminates.
-static JOBS: Mutex<Option<HashMap<u32, usize>>> = Mutex::new(None);
+/// What is tracked for one ticket, from the grant until `forget`.
+struct Entry {
+    /// Raw job handle (a `HANDLE` is not `Send`); None when the root could not be put in a job.
+    job: Option<usize>,
+    /// The newest client pid named for the ticket, and whether it is in the job.
+    root: u32,
+    inside: bool,
+}
 
-/// Pids of every process in the root's job object, creating the job and putting the root into it on first use.
-/// Processes the root spawns afterwards stay in the job even when their parent exits. Empty when the root cannot
-/// be assigned (gone, access denied, or already in a job that forbids nesting): callers then use the parent walk.
-/// shortcut: processes spawned before the first call are not in the job (the walk still finds those whose parent
-/// lives); `track` makes the first call at the grant, before the client knows it was granted, so only a root that
-/// already runs work at that point (an old client that registers late) loses the processes whose parent exited.
-fn job_pids(root: u32) -> Vec<u32> {
-    let mut g = JOBS.lock().unwrap_or_else(|e| e.into_inner());
-    let jobs = g.get_or_insert_with(HashMap::new);
-    let h = match jobs.get(&root) {
-        Some(&h) => HANDLE(h as *mut core::ffi::c_void),
-        None => {
-            if !same_process(root) {
-                return Vec::new();
-            }
-            let Some(h) = new_job(root) else {
-                return Vec::new();
-            };
-            jobs.insert(root, h.0 as usize);
-            h
-        }
-    };
-    let pids = job_members(h);
-    if pids.is_empty() {
-        jobs.remove(&root);
-        unsafe {
-            let _ = CloseHandle(h);
-        }
+static JOBS: Mutex<BTreeMap<Ticket, Entry>> = Mutex::new(BTreeMap::new());
+
+/// The tracked entries. A job handle is only used while this lock is held, so `forget` cannot close one in use.
+fn jobs() -> MutexGuard<'static, BTreeMap<Ticket, Entry>> {
+    JOBS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn handle(raw: usize) -> HANDLE {
+    HANDLE(raw as *mut core::ffi::c_void)
+}
+
+/// Puts `pid` into `job`. False when it cannot be (gone, access denied, or in a job hierarchy that forbids it).
+fn assign(job: HANDLE, pid: u32) -> bool {
+    unsafe {
+        let Ok(p) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) else {
+            return false;
+        };
+        let ok = AssignProcessToJobObject(job, p).is_ok();
+        let _ = CloseHandle(p);
+        ok
     }
-    pids
 }
 
 fn new_job(root: u32) -> Option<HANDLE> {
-    unsafe {
-        let p = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, root).ok()?;
-        let job = CreateJobObjectW(None, windows::core::PCWSTR::null()).ok();
-        let ok = job.is_some_and(|j| AssignProcessToJobObject(j, p).is_ok());
-        let _ = CloseHandle(p);
-        if !ok {
-            if let Some(j) = job {
-                let _ = CloseHandle(j);
-            }
-            return None;
-        }
-        job
+    let job = unsafe { CreateJobObjectW(None, windows::core::PCWSTR::null()) }.ok()?;
+    if assign(job, root) {
+        return Some(job);
     }
+    unsafe {
+        let _ = CloseHandle(job);
+    }
+    None
 }
 
 fn job_members(job: HANDLE) -> Vec<u32> {
@@ -344,123 +418,248 @@ fn job_members(job: HANDLE) -> Vec<u32> {
     }
 }
 
-/// Drops the job handle and recorded start of every root that is no longer a running ticket (its processes keep
-/// running; a later reuse of the pid starts a fresh job).
-pub fn forget_jobs_except(running: &[u32]) {
-    if let Some(m) = STARTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        m.retain(|pid, _| running.contains(pid));
-    }
-    let mut g = JOBS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(jobs) = g.as_mut() {
-        jobs.retain(|root, h| {
-            let keep = running.contains(root);
-            if !keep {
-                unsafe {
-                    let _ = CloseHandle(HANDLE(*h as *mut core::ffi::c_void));
-                }
-            }
-            keep
-        });
-    }
-}
-
-/// `root`, everything in its job object, and all their descendants: the one process set of a ticket, used for
-/// RAM and CPU, affinity, priority and the orphan filter.
-pub fn tree(root: u32, pairs: &[(u32, u32)]) -> Vec<u32> {
-    // The job's members are process objects and stay valid after the root exits (the msys wrapper case); only the
-    // root pid itself can be reused, so only it is checked.
-    let mut roots = job_pids(root);
-    if same_process(root) {
-        roots.push(root);
-    }
-    walk(&roots, pairs)
-}
-
-/// `roots` plus all their descendants, given (pid, parent pid) pairs. A process whose parent exited is only found
-/// when one of `roots` names it (the job members do); a stray process is never adopted.
-/// shortcut: Windows keeps a dead parent's pid in its children, so a process that got a dead non-root parent's pid
-/// can still be adopted; only the ticket root is checked against its creation time (`tree`).
-fn walk(roots: &[u32], pairs: &[(u32, u32)]) -> Vec<u32> {
-    let mut out: Vec<u32> = Vec::new();
-    for &r in roots {
-        if !out.contains(&r) {
-            out.push(r);
-        }
-    }
-    let mut i = 0;
-    while i < out.len() {
-        let parent = out[i];
-        for &(pid, ppid) in pairs {
-            if ppid == parent && pid != 0 && !out.contains(&pid) {
-                out.push(pid);
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Child;
+    use std::time::{Duration, Instant};
+    use windows::Win32::System::Threading::{GetPriorityClass, GetProcessAffinityMask};
 
-    // Ticket root 10 (bash) -> 20 (wrapper, exited) -> 30 (bash) -> 31, 32 (jest workers). 40 is another tool's node.
-    const PAIRS: [(u32, u32); 5] = [(10, 1), (30, 20), (31, 30), (32, 30), (40, 99)];
+    // Each test uses its own ticket numbers: the job map is process-wide.
 
-    #[test]
-    fn parent_walk_alone_loses_the_tree_below_an_exited_process() {
-        assert_eq!(walk(&[10], &PAIRS), vec![10]);
-    }
-
-    #[test]
-    fn job_members_pull_in_their_descendants_and_nothing_unrelated() {
-        let mut t = walk(&[10, 30], &PAIRS);
-        t.sort();
-        assert_eq!(t, vec![10, 30, 31, 32]);
-        assert!(!t.contains(&40));
-    }
-
-    #[test]
-    fn real_job_keeps_a_grandchild_after_its_parent_exits() {
-        // cmd waits ~1 s (so the job exists first), starts a detached ping and exits.
-        let mut cmd = Command::new("cmd")
-            .args([
-                "/c",
-                "ping -n 2 127.0.0.1 >nul & start /b ping -n 20 127.0.0.1 >nul",
-            ])
+    fn spawn(program: &str, args: &[&str]) -> Child {
+        Command::new(program)
+            .args(args)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .unwrap();
-        let root = cmd.id();
-        assert!(job_pids(root).contains(&root));
-        cmd.wait().unwrap();
-        let mut found = false;
-        for _ in 0..50 {
-            // The ping's parent (cmd) is gone, so only the job can still reach it.
-            if tree(root, &snapshot()).iter().any(|&p| p != root) {
-                found = true;
-                break;
+            .unwrap()
+    }
+
+    fn ping() -> Child {
+        spawn("ping", &["-n", "30", "127.0.0.1"])
+    }
+
+    /// Polls `f` for up to 10 s.
+    fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(v) = f() {
+                return v;
             }
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(50));
         }
-        WinProc.kill_tree(root);
-        assert!(found, "ping not found through the job");
-        assert!(job_pids(root).is_empty());
+    }
+
+    /// The members of `t` that run ping.exe.
+    fn pings(t: Ticket) -> Vec<u32> {
+        WinProc
+            .members(t)
+            .into_iter()
+            .filter(|&p| image_path(p).is_some_and(|p| p.to_lowercase().ends_with("ping.exe")))
+            .collect()
+    }
+
+    fn priority_and_mask(pid: u32) -> (u32, usize) {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).unwrap();
+            let (mut own, mut system) = (0usize, 0usize);
+            GetProcessAffinityMask(h, &mut own, &mut system).unwrap();
+            let class = GetPriorityClass(h);
+            let _ = CloseHandle(h);
+            (class, own)
+        }
+    }
+
+    #[test]
+    fn the_job_finds_a_grandchild_after_its_parent_exits_and_measures_it() {
+        let t = 9001;
+        let mut other = ping();
+        // cmd waits ~1 s (so it is tracked first), starts a detached ping and exits.
+        let mut cmd = spawn(
+            "cmd",
+            &[
+                "/c",
+                "ping -n 2 127.0.0.1 >nul & start /b ping -n 30 127.0.0.1 >nul",
+            ],
+        );
+        WinProc.track(t, cmd.id());
+        cmd.wait().unwrap();
+        // The ping's parent (cmd) is gone: only the job still reaches it.
+        let left = wait_for("the detached ping", || pings(t).first().copied());
+        let u = WinProc.usage(t).unwrap();
+        assert!(u.processes >= 1 && u.native, "{u:?}");
+        assert!(u.ram_bytes > 100_000, "{u:?}");
+        assert!(!WinProc.members(t).contains(&other.id()));
+        assert!(!WinProc.client_alive(t), "the client shell exited");
+        WinProc.kill(t);
+        wait_for("the job to empty", || {
+            WinProc.members(t).is_empty().then_some(())
+        });
+        assert!(!WinProc.is_alive(left));
+        assert!(other.try_wait().unwrap().is_none(), "unrelated process hit");
+        WinProc.forget(t);
+        assert!(WinProc.usage(t).is_none());
+        let _ = other.kill();
+        let _ = other.wait();
+    }
+
+    #[test]
+    fn job_accounting_counts_the_cpu_time_of_exited_children() {
+        let t = 9002;
+        // A child cmd burns CPU and exits while the tracked root still runs.
+        let mut root = spawn(
+            "cmd",
+            &[
+                "/c",
+                "ping -n 2 127.0.0.1 >nul & cmd /c for /l %i in (1,1,300000) do @cd . & ping -n 30 127.0.0.1 >nul",
+            ],
+        );
+        WinProc.track(t, root.id());
+        wait_for("CPU time of the burner", || {
+            WinProc.usage(t).filter(|u| u.cpu_secs > 0.2).map(drop)
+        });
+        WinProc.kill(t);
+        let _ = root.wait();
+        WinProc.forget(t);
+    }
+
+    #[test]
+    fn limits_reach_members_and_later_children_and_come_off_again() {
+        let t = 9003;
+        let mut root = spawn(
+            "cmd",
+            &["/c", "ping -n 3 127.0.0.1 >nul & ping -n 30 127.0.0.1 >nul"],
+        );
+        WinProc.track(t, root.id());
+        let first = wait_for("the first ping", || pings(t).first().copied());
+        // The test's own mask may be restricted; lifting the limit gives every core.
+        let every = (u64::MAX >> (64 - crate::config::threads().clamp(1, 64))) as usize;
+        assert!(WinProc.limit(t, 0b1, true));
+        let low = (BELOW_NORMAL_PRIORITY_CLASS.0, 1);
+        assert_eq!(priority_and_mask(root.id()), low);
+        assert_eq!(priority_and_mask(first), low);
+        let later = wait_for("the second ping", || {
+            pings(t).into_iter().find(|&p| p != first)
+        });
+        assert_eq!(priority_and_mask(later), low, "inherited, no walk");
+        assert!(WinProc.limit(t, 0, false));
+        assert_eq!(priority_and_mask(later), (NORMAL_PRIORITY_CLASS.0, every));
+        WinProc.kill(t);
+        let _ = root.wait();
+        WinProc.forget(t);
+        assert!(!WinProc.limit(t, 1, true), "an untracked ticket");
+    }
+
+    #[test]
+    fn forgetting_a_job_never_ends_its_processes() {
+        let t = 9004;
+        let mut root = ping();
+        WinProc.track(t, root.id());
+        assert!(WinProc.limit(t, 0b1, true));
+        // The same close happens to every handle when Testdeck exits.
+        WinProc.forget(t);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(root.try_wait().unwrap().is_none());
+        let _ = root.kill();
+        let _ = root.wait();
+    }
+
+    #[test]
+    fn requeue_kills_the_native_work_and_spares_the_client_shell() {
+        let t = 9005;
+        // The root stands for the client shell: it goes on to a second ping once the first is stopped.
+        let mut root = spawn(
+            "cmd",
+            &[
+                "/c",
+                "ping -n 30 127.0.0.1 >nul & ping -n 30 127.0.0.1 >nul",
+            ],
+        );
+        WinProc.track(t, root.id());
+        let first = wait_for("the first ping", || pings(t).first().copied());
+        assert_eq!(WinProc.kill_descendants(t), 1);
+        wait_for("the next ping of the surviving root", || {
+            pings(t).into_iter().find(|&p| p != first)
+        });
+        assert!(root.try_wait().unwrap().is_none(), "the root was killed");
+        assert_eq!(WinProc.kill_descendants(t + 500), 0, "an untracked ticket");
+        WinProc.kill(t);
+        let _ = root.wait();
+        WinProc.forget(t);
+    }
+
+    #[test]
+    fn a_new_ticket_of_the_same_shell_takes_over_its_job() {
+        let (a, b) = (9006, 9007);
+        let mut root = ping();
+        WinProc.track(a, root.id());
+        assert!(!WinProc.hand_over(a, b, root.id() + 4), "another shell");
+        let mut busy = ping();
+        WinProc.track(b, busy.id());
+        assert!(!WinProc.hand_over(a, b, root.id()), "b has its own job");
+        WinProc.kill(b);
+        let _ = busy.wait();
+        WinProc.forget(b);
+        assert!(WinProc.hand_over(a, b, root.id()));
+        assert!(WinProc.members(a).is_empty());
+        assert!(WinProc.members(b).contains(&root.id()));
+        WinProc.kill(b);
+        let _ = root.wait();
+        WinProc.forget(b);
+    }
+
+    #[test]
+    fn a_child_of_one_job_gets_its_own_nested_job() {
+        let (a, b) = (9009, 9010);
+        let mut root = spawn(
+            "cmd",
+            &[
+                "/c",
+                "ping -n 30 127.0.0.1 >nul & ping -n 30 127.0.0.1 >nul",
+            ],
+        );
+        WinProc.track(a, root.id());
+        let child = wait_for("the first ping", || pings(a).first().copied());
+        // A child of an ended or running job asks for its own turn.
+        WinProc.track(b, child);
+        assert_eq!(WinProc.members(b), vec![child]);
+        assert!(WinProc.members(a).contains(&child));
+        WinProc.kill(b);
+        wait_for("the nested job to empty", || {
+            WinProc.members(b).is_empty().then_some(())
+        });
+        assert!(root.try_wait().unwrap().is_none(), "the outer job was hit");
+        WinProc.kill(a);
+        let _ = root.wait();
+        WinProc.forget(a);
+        WinProc.forget(b);
+    }
+
+    #[test]
+    fn shells_are_told_from_native_work() {
+        for p in [
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\env.exe",
+            r"C:\Program Files\Git\mingw64\bin\curl.exe",
+            r"C:\Windows\System32\conhost.exe",
+        ] {
+            assert!(is_shell(p), "{p}");
+        }
+        for p in [
+            r"C:\Program Files\nodejs\node.exe",
+            r"C:\Windows\System32\cmd.exe",
+        ] {
+            assert!(!is_shell(p), "{p}");
+        }
     }
 
     #[test]
     fn a_reused_pid_is_not_killed_by_taskkill() {
-        let mut other = Command::new("ping")
-            .args(["-n", "20", "127.0.0.1"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut other = ping();
         let pid = other.id();
         // The ticket recorded another process under this pid: the pid was reused.
         let stale = process_start(pid).unwrap() + 1;
@@ -470,10 +669,20 @@ mod tests {
             .get_or_insert_with(HashMap::new)
             .insert(pid, stale);
         assert!(!same_process(pid));
-        assert!(tree(pid, &snapshot()).is_empty(), "adopted a reused pid");
-        assert_eq!(WinProc.kill_descendants(pid), 0);
-        WinProc.kill_tree(pid);
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        // A ticket whose root is outside any job is the one case that kills by pid.
+        let t = 9008;
+        jobs().insert(
+            t,
+            Entry {
+                job: None,
+                root: pid,
+                inside: false,
+            },
+        );
+        assert!(!WinProc.client_alive(t));
+        WinProc.kill(t);
+        WinProc.kill_pid_tree(pid);
+        std::thread::sleep(Duration::from_millis(300));
         assert!(
             other.try_wait().unwrap().is_none(),
             "taskkill hit a reused pid"
@@ -481,46 +690,8 @@ mod tests {
         // Recorded correctly, the same kill reaches the process.
         record_start(pid);
         assert!(same_process(pid));
-        WinProc.kill_tree(pid);
+        WinProc.kill(t);
         assert!(other.wait().is_ok());
-        STARTS.lock().unwrap().as_mut().unwrap().remove(&pid);
-    }
-
-    #[test]
-    fn track_covers_the_root_and_its_later_children_but_never_an_unrelated_process() {
-        let ping = |secs: u32| {
-            Command::new("ping")
-                .args(["-n", &secs.to_string(), "127.0.0.1"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap()
-        };
-        // Another tool's process, started before and outside the ticket.
-        let mut other = ping(20);
-        let mut root = Command::new("cmd")
-            .args(["/c", "ping -n 3 127.0.0.1 >nul & ping -n 20 127.0.0.1 >nul"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        WinProc.track(root.id());
-        let mut seen = Vec::new();
-        for _ in 0..40 {
-            seen = tree(root.id(), &snapshot());
-            if seen.len() > 1 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        WinProc.kill_tree(root.id());
-        let _ = other.kill();
-        let _ = (root.wait(), other.wait());
-        assert!(seen.contains(&root.id()) && seen.len() > 1, "{seen:?}");
-        assert!(!seen.contains(&other.id()), "unrelated process adopted");
+        WinProc.forget(t);
     }
 }

@@ -286,6 +286,10 @@ fn log_err<T: Default>(what: &str, r: rusqlite::Result<T>) -> T {
 }
 
 impl JobSink for History {
+    fn last_suite_total(&self, command: &str) -> Option<u32> {
+        History::last_suite_total(self, command)
+    }
+
     fn record(&self, job: &FinishedJob) {
         if let Err(e) = self.insert(job) {
             eprintln!(

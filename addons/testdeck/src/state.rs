@@ -2,38 +2,71 @@
 //! HTTP API, the tick loop and the UI call. Every operation locks `core` briefly and wakes the long-polls.
 use crate::config::Config;
 use crate::mirror::Mirror;
+use crate::progress::JobProgress;
 use crate::scheduler::{
-    EndReason, Env, Finished, Kind, Poll, Request, Running, Scheduler, Secs, Ticket,
-    DEFAULT_EXPECTED_SECS,
+    EndReason, Env, Finished, Kind, Poll, Request, Scheduler, Secs, Ticket, DEFAULT_EXPECTED_SECS,
 };
 use serde::Serialize;
 use serde_json::json;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 
-/// Process control by Windows pid. Phase 2 implements it in `winproc.rs`.
+/// What a ticket's job object reports.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Usage {
+    /// User and kernel time of every process that was ever in the job.
+    pub cpu_secs: f64,
+    /// Working sets of the members.
+    pub ram_bytes: u64,
+    /// Members alive now.
+    pub processes: u32,
+    /// A member is something other than a Git Bash process: the job does work, it is not just waiting in its shells.
+    pub native: bool,
+}
+
+/// Process control: liveness by Windows pid, everything else by the ticket's job object (`winproc.rs`).
 pub trait ProcCtl: Send + Sync {
     fn is_alive(&self, win_pid: u32) -> bool;
-    /// Starts tracking the process tree of a ticket's client at the grant, before the client replies to anything
-    /// the grant tells it and so before it starts any work: whatever it spawns later belongs to the ticket even
-    /// when its parent exits.
-    fn track(&self, _win_pid: u32) {}
-    /// BELOW_NORMAL when `below_normal`, else NORMAL, on the process and all its descendants.
-    fn set_tree_priority(&self, win_pid: u32, below_normal: bool);
-    fn kill_tree(&self, win_pid: u32);
-    /// Kills every descendant of the process but not the process itself (RAM requeue: the client shell survives).
-    /// Returns how many native process trees it killed (0 = nothing was stopped, so no RAM was freed).
-    fn kill_descendants(&self, _win_pid: u32) -> usize {
+    /// Puts the ticket's client into its job object, at the grant, before the client replies to anything the grant
+    /// tells it and so before it starts any work: whatever it spawns later belongs to the ticket even when its
+    /// parent exits.
+    fn track(&self, _t: Ticket, _win_pid: u32) {}
+    /// A new ticket of the same, still running client shell takes over the job of its ended ticket `from`.
+    fn hand_over(&self, _from: Ticket, _to: Ticket, _win_pid: u32) -> bool {
+        false
+    }
+    /// Sets the job's limits: the CPU cores in `affinity` (0 = every core) and BELOW_NORMAL or NORMAL priority.
+    /// False when it could not, so the caller tries again.
+    fn limit(&self, _t: Ticket, _affinity: u64, _below_normal: bool) -> bool {
+        true
+    }
+    fn usage(&self, _t: Ticket) -> Option<Usage> {
+        None
+    }
+    /// Pids of the job's members.
+    fn members(&self, _t: Ticket) -> Vec<u32> {
+        Vec::new()
+    }
+    /// The client shell named for the ticket is still the same running process.
+    fn client_alive(&self, _t: Ticket) -> bool {
+        false
+    }
+    /// Kill of a running ticket: its job, and the client's process tree when the client could not be put in it.
+    fn kill(&self, _t: Ticket) {}
+    /// Terminates the members of the ticket's job and nothing else.
+    fn end_job(&self, _t: Ticket) {}
+    /// Kills the job's native processes but neither the client shell nor any other Git Bash process (RAM requeue).
+    /// Returns how many it killed (0 = nothing was stopped, so no RAM was freed).
+    fn kill_descendants(&self, _t: Ticket) -> usize {
         0
     }
-    /// Locks the process and all its descendants to the CPU cores in `mask`; their new children inherit it.
-    fn set_tree_affinity(&self, _win_pid: u32, _mask: u64) {}
-    /// Called once a tick under the core lock with the pids of every running ticket: whatever else was tracked
-    /// (job handles) can go. Runs under the lock so a ticket granted meanwhile is in the list.
-    fn forget_except(&self, _running: &[u32]) {}
+    /// Stops tracking the ticket. Its processes keep running.
+    fn forget(&self, _t: Ticket) {}
+    /// Kills a process tree that belongs to no ticket (an orphan).
+    fn kill_pid_tree(&self, _win_pid: u32) {}
 }
 
 /// Treats every process as alive and does nothing; staleness then comes from missed heartbeats only.
@@ -42,8 +75,29 @@ impl ProcCtl for NoProcCtl {
     fn is_alive(&self, _win_pid: u32) -> bool {
         true
     }
-    fn set_tree_priority(&self, _win_pid: u32, _below_normal: bool) {}
-    fn kill_tree(&self, _win_pid: u32) {}
+}
+
+/// Processes still in a job's job object this long after the ticket ended are leftovers.
+pub const LEFTOVER_GRACE_SECS: Secs = 30.0;
+
+/// A job that ended while its job object may still hold processes.
+#[derive(Clone, Debug, Serialize)]
+pub struct Leftover {
+    pub ticket: Ticket,
+    pub requester: String,
+    pub command: String,
+    #[serde(skip)]
+    pub win_pid: Option<u32>,
+    #[serde(skip)]
+    pub ended_at: Secs,
+    pub reason: EndReason,
+    /// Past the grace with processes of its own: shown, with Kill and Ignore.
+    #[serde(skip)]
+    pub listed: bool,
+    pub processes: u32,
+    pub ram_mb: f32,
+    /// The shell that held the ticket still runs, so Kill ends it too.
+    pub client_alive: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -55,9 +109,13 @@ pub struct LoadPoint {
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct JobLoad {
-    /// Cores in use: 1.0 is one fully busy core.
+    /// Cores in use since the last tick: 1.0 is one fully busy core.
     pub cpu: f32,
     pub ram_mb: f32,
+    /// CPU time of the whole job so far.
+    pub cpu_secs: f64,
+    /// See `Usage::native`.
+    pub native: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -68,7 +126,7 @@ pub struct Load {
     pub ram_total_gb: f32,
     /// One point per tick for the last `LOAD_HISTORY_SECS`.
     pub history: VecDeque<LoadPoint>,
-    /// Process-tree CPU/RAM per running ticket.
+    /// CPU and RAM per running ticket, from its job object.
     pub per_ticket: HashMap<Ticket, JobLoad>,
 }
 
@@ -90,8 +148,8 @@ impl Load {
 
 /// Samples the machine once per tick. Phase 2 implements it in `sysmon.rs`.
 pub trait LoadSource: Send {
-    /// Updates `load` in place; `pids` are the (ticket, Windows pid) pairs of the running jobs.
-    fn refresh(&mut self, now: Secs, pids: &[(Ticket, u32)], load: &mut Load);
+    /// Updates the machine figures of `load` in place.
+    fn refresh(&mut self, now: Secs, load: &mut Load);
 }
 
 /// A constant load, for tests and until the real sampler exists.
@@ -100,7 +158,7 @@ pub struct FixedLoad {
     pub ram_free_gb: f32,
 }
 impl LoadSource for FixedLoad {
-    fn refresh(&mut self, now: Secs, _pids: &[(Ticket, u32)], load: &mut Load) {
+    fn refresh(&mut self, now: Secs, load: &mut Load) {
         load.cpu_avg = self.cpu;
         load.ram_free_gb = self.ram_free_gb;
         load.push(LoadPoint {
@@ -145,6 +203,10 @@ pub struct FinishedJob {
 
 pub trait JobSink: Send + Sync {
     fn record(&self, job: &FinishedJob);
+    /// The suite total of the last recorded run of `command`.
+    fn last_suite_total(&self, _command: &str) -> Option<u32> {
+        None
+    }
 }
 pub struct NullSink;
 impl JobSink for NullSink {
@@ -179,6 +241,12 @@ pub struct Core {
     /// Where `set_config` saves; None in tests.
     pub config_path: Option<PathBuf>,
     pub load: Load,
+    /// Jest suite progress per running ticket, read from the logs by the tick (`guard.rs`).
+    pub progress: HashMap<Ticket, JobProgress>,
+    /// Ended jobs whose job object is still held; the listed ones are leftovers.
+    pub ended: Vec<Leftover>,
+    /// (time, job CPU seconds) of the last sample per running ticket.
+    meter: HashMap<Ticket, (Secs, f64)>,
     /// Average duration per command, filled from history; feeds the ETA.
     pub job_stats: HashMap<String, Secs>,
     /// The tray toggle.
@@ -237,6 +305,141 @@ impl Core {
         self.sched
             .eta_secs(t, now, self.slot_limit(), &|c| self.expected_secs(c))
     }
+
+    /// The leftovers to show.
+    pub fn leftovers(&self) -> impl Iterator<Item = &Leftover> {
+        self.ended.iter().filter(|e| e.listed)
+    }
+
+    /// Keeps an ended job's object: after the grace, whatever still runs in it is a leftover.
+    fn end(&mut self, f: &Finished) {
+        self.meter.remove(&f.run.ticket);
+        self.ended.push(Leftover {
+            ticket: f.run.ticket,
+            requester: f.run.req.requester.clone(),
+            command: f.run.req.command.clone(),
+            win_pid: f.run.req.win_pid,
+            ended_at: f.ended_at,
+            reason: f.reason,
+            listed: false,
+            processes: 0,
+            ram_mb: 0.0,
+            client_alive: false,
+        });
+    }
+
+    /// Client pids of the running (except `but`) and queued jobs, and the members of those running ones.
+    fn live_pids(&self, ctl: &dyn ProcCtl, but: Ticket) -> HashSet<u32> {
+        let mut pids: HashSet<u32> = self
+            .sched
+            .queue
+            .iter()
+            .filter_map(|q| q.req.win_pid)
+            .collect();
+        for r in self.sched.running.iter().filter(|r| r.ticket != but) {
+            pids.extend(r.req.win_pid);
+            pids.extend(ctl.members(r.ticket));
+        }
+        pids
+    }
+
+    /// Tracks the client of running ticket `t` and sets its job's limits.
+    fn track(&mut self, ctl: &dyn ProcCtl, t: Ticket, pid: u32, now: Secs) {
+        // The same shell asking again (a RAM requeue, or a second run) is still inside its ended job.
+        let before = self.ended.iter().position(|e| e.win_pid == Some(pid));
+        let handed = before.filter(|&i| {
+            let old = self.ended[i].ticket;
+            let live = self.live_pids(ctl, t);
+            // Not while that job also holds another ticket's client.
+            let shared = ctl
+                .members(old)
+                .iter()
+                .any(|p| *p != pid && live.contains(p));
+            !shared && ctl.hand_over(old, t, pid)
+        });
+        match handed {
+            Some(i) => {
+                self.ended.remove(i);
+            }
+            None => ctl.track(t, pid),
+        }
+        // The baseline of the first interval.
+        if let Some(u) = ctl.usage(t) {
+            self.meter.entry(t).or_insert((now, u.cpu_secs));
+        }
+        self.apply_limits(ctl, t, true);
+    }
+
+    /// Job limits of ticket `t`: one shared core mask for every job but the gate, low priority in user mode. Set when
+    /// they change (`force`: whatever was set before).
+    fn apply_limits(&mut self, ctl: &dyn ProcCtl, t: Ticket, force: bool) {
+        let below = self.user_mode();
+        let shared = if self.config.cpu_cap {
+            shared_mask(crate::config::threads())
+        } else {
+            0
+        };
+        let Some(r) = self.sched.running.iter_mut().find(|r| r.ticket == t) else {
+            return;
+        };
+        let mask = if r.req.kind == Kind::Gate { 0 } else { shared };
+        if r.req.win_pid.is_some()
+            && (force || (mask, below) != (r.cpu_mask, r.below_normal))
+            && ctl.limit(t, mask, below)
+        {
+            (r.cpu_mask, r.below_normal) = (mask, below);
+        }
+    }
+
+    /// Drops the ended jobs whose object is empty, and after the grace lists the others as leftovers (or ends them,
+    /// when the setting says so).
+    fn sweep_leftovers(&mut self, ctl: &dyn ProcCtl, now: Secs) {
+        if self.ended.is_empty() {
+            return;
+        }
+        let live = self.live_pids(ctl, 0);
+        let auto = self.config.kill_leftovers;
+        self.ended.retain_mut(|e| {
+            let Some(u) = ctl.usage(e.ticket).filter(|u| u.processes > 0) else {
+                ctl.forget(e.ticket);
+                return false;
+            };
+            // A job that holds a running or waiting client is not left over: killing it would kill that client.
+            e.listed = now - e.ended_at >= LEFTOVER_GRACE_SECS
+                && !ctl.members(e.ticket).iter().any(|p| live.contains(p));
+            if !e.listed {
+                return true;
+            }
+            e.processes = u.processes;
+            e.ram_mb = u.ram_bytes as f32 / MIB;
+            e.client_alive = ctl.client_alive(e.ticket);
+            // Automatically only after the client released the ticket and left: a stale or requeued client may still
+            // be at work.
+            if auto && e.reason == EndReason::Released && !e.client_alive {
+                eprintln!(
+                    "testdeck: ending {} leftover processes of ticket {} ({})",
+                    e.processes, e.ticket, e.requester
+                );
+                ctl.end_job(e.ticket);
+                ctl.forget(e.ticket);
+                return false;
+            }
+            true
+        });
+    }
+}
+
+const MIB: f32 = 1024.0 * 1024.0;
+
+/// Every logical core but 0 and 1 (one physical core stays free for Windows and the UI); 0 = no lock, on a PC with
+/// nothing to spare.
+fn shared_mask(cores: u32) -> u64 {
+    let n = cores.min(64);
+    if n <= 2 {
+        0
+    } else {
+        (u64::MAX >> (64 - n)) & !0b11
+    }
 }
 
 pub struct AppState {
@@ -261,13 +464,16 @@ impl AppState {
     pub fn new(config: Config, config_path: Option<PathBuf>, deps: Deps) -> Shared {
         let mut load = Load::default();
         let mut source = deps.load;
-        source.refresh(0.0, &[], &mut load);
+        source.refresh(0.0, &mut load);
         let core = Core {
             sched: Scheduler::new(),
             mirror: Mirror::new(config.mirror_path()),
             config,
             config_path,
             load,
+            progress: HashMap::new(),
+            ended: Vec::new(),
+            meter: HashMap::new(),
             job_stats: HashMap::new(),
             user_mode_manual: false,
             idle_secs: deps.idle.idle_secs(),
@@ -315,13 +521,13 @@ impl AppState {
         for &(t, _) in &grants {
             if let Some(r) = c.sched.running.iter().find(|r| r.ticket == t) {
                 let gate = r.req.kind == Kind::Gate && c.config.gate_exclusive;
-                // Under the core lock, so a client polling for its grant cannot see it before its tree is tracked.
-                if let Some(pid) = r.req.win_pid {
-                    proc_ctl.track(pid);
+                let (shell_pid, win_pid) = (r.req.shell_pid, r.req.win_pid);
+                // Under the core lock, so a client polling for its grant cannot see it before its job is set up.
+                if let Some(pid) = win_pid {
+                    c.track(proc_ctl, t, pid, now);
                 }
                 // shortcut: when an old script took the slot dir first, the grant stands without a mirror dir.
-                c.mirror
-                    .grant(t, gate, c.config.slots, r.req.shell_pid, r.req.win_pid);
+                c.mirror.grant(t, gate, c.config.slots, shell_pid, win_pid);
             }
         }
         grants.len()
@@ -362,10 +568,11 @@ impl AppState {
 
     pub fn started(&self, t: Ticket, win_pid: Option<u32>, log_glob: Option<String>) -> bool {
         let now = self.now();
-        let ok = self.lock().sched.started(t, win_pid, log_glob, now);
-        // A client that names its runner here (not at the grant) gets that process tracked from now on.
+        let mut c = self.lock();
+        let ok = c.sched.started(t, win_pid, log_glob, now);
+        // A client that names its runner here (not at the grant) gets that process into its job from now on.
         if let Some(pid) = win_pid.filter(|_| ok) {
-            self.proc_ctl.track(pid);
+            c.track(&*self.proc_ctl, t, pid, now);
         }
         ok
     }
@@ -378,6 +585,9 @@ impl AppState {
     pub fn release(&self, t: Ticket, exit_code: Option<i32>) -> bool {
         let f = self.with_admit(|c, now| {
             let f = c.sched.release(t, exit_code, now);
+            if let Some(f) = &f {
+                c.end(f);
+            }
             c.mirror.release(t);
             f
         });
@@ -409,7 +619,7 @@ impl AppState {
         self.with_admit(|c, _| c.sched.paused = paused)
     }
 
-    /// Kills a running job's process tree, or cancels a queued request.
+    /// Kills a running job's processes, or cancels a queued request.
     pub fn kill(&self, t: Ticket) -> bool {
         let f = self.with_admit(|c, now| {
             let f = c.sched.kill(t, now);
@@ -417,14 +627,40 @@ impl AppState {
             f
         });
         let Some(f) = f else { return self.cancel(t) };
-        if let Some(pid) = f.run.req.win_pid {
-            self.proc_ctl.kill_tree(pid);
-        }
+        self.proc_ctl.kill(t);
+        self.proc_ctl.forget(t);
         self.finish(f);
         true
     }
 
-    /// The tray toggle; the next tick applies the process priorities.
+    /// The Kill button of a leftover: ends the processes still in that job's object.
+    pub fn kill_leftover(&self, t: Ticket) -> bool {
+        let now = self.now();
+        let mut c = self.lock();
+        // Checked again now: a client in that job may have asked for a turn since the row was drawn.
+        c.sweep_leftovers(&*self.proc_ctl, now);
+        let Some(i) = c.ended.iter().position(|e| e.listed && e.ticket == t) else {
+            return false;
+        };
+        c.ended.remove(i);
+        self.proc_ctl.end_job(t);
+        self.proc_ctl.forget(t);
+        true
+    }
+
+    /// The Ignore button of a leftover: its processes keep running, without limits, and are not listed again.
+    pub fn ignore_leftover(&self, t: Ticket) -> bool {
+        let mut c = self.lock();
+        let Some(i) = c.ended.iter().position(|e| e.listed && e.ticket == t) else {
+            return false;
+        };
+        c.ended.remove(i);
+        self.proc_ctl.limit(t, 0, false);
+        self.proc_ctl.forget(t);
+        true
+    }
+
+    /// The tray toggle; the next tick applies the job priorities.
     pub fn set_user_mode(&self, on: bool) {
         self.with_admit(|c, _| c.user_mode_manual = on)
     }
@@ -443,39 +679,66 @@ impl AppState {
         Ok(())
     }
 
-    /// Once a second: sample load and idle, reap stale tickets, admit, re-apply process priorities.
+    /// Once a second: sample load, idle and the jobs, reap stale tickets, admit, keep the job limits and leftovers.
     pub fn tick(&self) {
         let now = self.now();
-        let (mut load, pids) = {
+        let (mut load, jobs) = {
             let c = self.lock();
-            let pids: Vec<(Ticket, u32)> = c
+            let jobs: Vec<(Ticket, Option<u32>)> = c
                 .sched
                 .running
                 .iter()
-                .filter_map(|r| r.req.win_pid.map(|p| (r.ticket, p)))
+                .map(|r| (r.ticket, r.req.win_pid))
                 .collect();
-            (c.load.clone(), pids)
+            (c.load.clone(), jobs)
         };
         self.load_source
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .refresh(now, &pids, &mut load);
-        let idle = self.idle.idle_secs();
-        let dead: Vec<u32> = pids
+            .refresh(now, &mut load);
+        let usage: Vec<(Ticket, Usage)> = jobs
             .iter()
-            .map(|&(_, p)| p)
+            .filter_map(|&(t, _)| Some((t, self.proc_ctl.usage(t)?)))
+            .collect();
+        let idle = self.idle.idle_secs();
+        let dead: Vec<u32> = jobs
+            .iter()
+            .filter_map(|&(_, p)| p)
             .filter(|&p| !self.proc_ctl.is_alive(p))
             .collect();
-        let mut affinities = Vec::new();
-        let (finished, priorities, changed) = {
+        let (finished, changed) = {
             let mut g = self.lock();
             let c = &mut *g;
             let (user_before, queued_before) = (c.user_mode(), c.sched.queue.len());
+            load.per_ticket.clear();
+            for (t, u) in usage {
+                if !c.sched.running.iter().any(|r| r.ticket == t) {
+                    continue;
+                }
+                let (at, cpu_secs) = c
+                    .meter
+                    .insert(t, (now, u.cpu_secs))
+                    .unwrap_or((now, u.cpu_secs));
+                // A baseline taken after this tick read its clock gives no interval yet.
+                let cores = if now > at {
+                    ((u.cpu_secs - cpu_secs) / (now - at)).max(0.0)
+                } else {
+                    0.0
+                };
+                let job = JobLoad {
+                    cpu: cores as f32,
+                    ram_mb: u.ram_bytes as f32 / MIB,
+                    cpu_secs: u.cpu_secs,
+                    native: u.native,
+                };
+                load.per_ticket.insert(t, job);
+            }
             c.load = load;
             c.idle_secs = idle;
             let timeout = c.config.heartbeat_timeout_secs as Secs;
             let finished = c.sched.reap(now, timeout, &|p| !dead.contains(&p));
             for f in &finished {
+                c.end(f);
                 c.mirror.release(f.run.ticket);
             }
             // Only a change a long-poll can see wakes the waiting requests: a grant, an ended job, a dropped queue
@@ -483,39 +746,13 @@ impl AppState {
             let mut changed = !finished.is_empty() || c.sched.queue.len() != queued_before;
             changed |= Self::admit_locked(c, now, &*self.proc_ctl) > 0;
             changed |= c.user_mode() != user_before;
-            let running: Vec<u32> = c
-                .sched
-                .running
-                .iter()
-                .filter_map(|r| r.req.win_pid)
-                .collect();
-            self.proc_ctl.forget_except(&running);
-            let user_mode = c.user_mode();
-            let mut priorities = Vec::new();
-            affinities.extend(assign_cores(c));
-            for r in c.sched.running.iter_mut() {
-                let Some(p) = r.req.win_pid else { continue };
-                if r.cpu_mask != 0 {
-                    // Re-applied every tick, like the priority, so no process of the tree escapes the lock.
-                    affinities.push((p, r.cpu_mask));
-                }
-                if user_mode {
-                    // Re-applied every tick so new child processes are lowered too.
-                    priorities.push((p, true));
-                    r.below_normal = true;
-                } else if r.below_normal {
-                    priorities.push((p, false));
-                    r.below_normal = false;
-                }
+            let running: Vec<Ticket> = c.sched.running.iter().map(|r| r.ticket).collect();
+            for t in running {
+                c.apply_limits(&*self.proc_ctl, t, false);
             }
-            (finished, priorities, changed)
+            c.sweep_leftovers(&*self.proc_ctl, now);
+            (finished, changed)
         };
-        for (p, below) in priorities {
-            self.proc_ctl.set_tree_priority(p, below);
-        }
-        for (p, mask) in affinities {
-            self.proc_ctl.set_tree_affinity(p, mask);
-        }
         if changed {
             self.changed();
         }
@@ -531,25 +768,20 @@ impl AppState {
     /// waiting for a lane): requeueing it would free no RAM and leave its client running without a slot.
     pub fn requeue(&self, t: Ticket) -> bool {
         let now = self.now();
-        let pid = {
-            let mut c = self.lock();
-            let pid = c
-                .sched
-                .running
-                .iter()
-                .find(|r| r.ticket == t)
-                .and_then(|r| r.req.win_pid);
-            // Mark first, kill second: the client sees jest die and asks at once, and that heartbeat must already
-            // answer "requeue" (an "ok" there reports the stopped run as finished).
-            pid.filter(|_| c.sched.mark_requeue_pending(t, now))
-        };
-        let Some(pid) = pid else { return false };
-        if self.proc_ctl.kill_descendants(pid) == 0 {
+        // Mark first, kill second: the client sees jest die and asks at once, and that heartbeat must already
+        // answer "requeue" (an "ok" there reports the stopped run as finished).
+        if !self.lock().sched.mark_requeue_pending(t, now) {
+            return false;
+        }
+        if self.proc_ctl.kill_descendants(t) == 0 {
             self.lock().sched.forget_requeued(t);
             return false;
         }
         let f = self.with_admit(|c, now| {
             let f = c.sched.requeue(t, now);
+            if let Some(f) = &f {
+                c.end(f);
+            }
             c.mirror.release(t);
             f
         });
@@ -658,6 +890,9 @@ impl AppState {
                     "workers": r.workers, "elapsed_secs": (now - r.granted_at).round() as u64,
                     "win_pid": r.req.win_pid, "below_normal": r.below_normal,
                     "stalled": r.stalled,
+                    "cores": c.load.per_ticket.get(&r.ticket).map(|l| l.cpu),
+                    "ram_mb": c.load.per_ticket.get(&r.ticket).map(|l| l.ram_mb),
+                    "progress": c.progress.get(&r.ticket),
                 })
             })
             .collect();
@@ -711,6 +946,7 @@ impl AppState {
             "free_slots": free_slots,
             "load": { "cpu_avg": c.load.cpu_avg, "ram_free_gb": c.load.ram_free_gb },
             "running": running, "queue": queue,
+            "leftovers": c.leftovers().collect::<Vec<_>>(),
             "gate_asking": c.sched.gate_asking, "gates_held": c.env(now).gates_held,
         })
     }
@@ -728,129 +964,272 @@ impl AppState {
     }
 }
 
-/// Gives each running non-gate job without cores its `workers` least-used cores, highest first, so core 0 stays free
-/// for Windows and the Testdeck window. With `cpu_cap` off, locked jobs get every core back: returns those trees.
-fn assign_cores(c: &mut Core) -> Vec<(u32, u64)> {
-    let n = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(64);
-    let all = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-    if !c.config.cpu_cap {
-        return c
-            .sched
-            .running
-            .iter_mut()
-            .filter(|r| r.cpu_mask != 0)
-            .filter_map(|r| {
-                r.cpu_mask = 0;
-                r.req.win_pid.map(|p| (p, all))
-            })
-            .collect();
-    }
-    let budget = (crate::scheduler::worker_budget(&c.config, n as u32) as usize).min(n);
-    split_cores(&mut c.sched.running, budget, n);
-    Vec::new()
-}
-
-/// The gate keeps every core. The others get one block each, from the highest core down in grant order, so the low
-/// cores stay free for Windows and a job keeps its place while the ones after it come and go. The blocks follow the
-/// jobs that run now (the tick re-applies them): a job granted more workers than its share to start with widens as
-/// soon as the others end, because jest cannot add workers but can use more cores.
-fn split_cores(running: &mut [Running], budget: usize, n: usize) {
-    let mut jobs: Vec<usize> = (0..running.len())
-        .filter(|&i| running[i].req.kind != Kind::Gate)
-        .collect();
-    jobs.sort_by(|&a, &b| running[a].granted_at.total_cmp(&running[b].granted_at));
-    let total: usize = jobs
-        .iter()
-        .map(|&i| running[i].workers.max(1) as usize)
-        .sum();
-    let mut top = n;
-    for i in jobs {
-        let w = running[i].workers.max(1) as usize;
-        // Alone, or with room for everyone: a core per worker. Otherwise a share of the budget in proportion to the
-        // workers, so a job that started alone with every worker gives cores back to the next one.
-        let share = if total <= budget {
-            w
-        } else {
-            (budget * w / total).max(1)
-        }
-        .min(n);
-        if share > top {
-            // More jobs than cores: start again from the top and let blocks overlap.
-            top = n;
-        }
-        running[i].cpu_mask = (top - share..top).fold(0, |m, k| m | 1 << k);
-        top -= share;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn job(kind: Kind, workers: u32, granted_at: Secs) -> Running {
-        Running {
-            ticket: granted_at as Ticket,
-            req: Request {
-                kind,
-                cwd: String::new(),
-                command: "jest".into(),
-                requester: "test".into(),
-                priority: 0,
-                log_glob: None,
-                shell_pid: None,
-                win_pid: None,
-                requeue_ok: false,
-                requeue_of: None,
-            },
-            workers,
-            granted_at,
-            last_heartbeat: granted_at,
-            below_normal: false,
-            stalled: false,
-            cpu_mask: 0,
+    /// A fake process model: records the calls, and answers from what the test sets.
+    #[derive(Default)]
+    struct Recorder {
+        calls: Mutex<Vec<String>>,
+        /// Job object per ticket: (cpu seconds, member pids).
+        jobs: Mutex<HashMap<Ticket, (f64, Vec<u32>)>>,
+        client_alive: std::sync::atomic::AtomicBool,
+    }
+    impl Recorder {
+        fn log(&self, call: String) {
+            self.calls.lock().unwrap().push(call);
+        }
+        fn took(&self) -> Vec<String> {
+            std::mem::take(&mut self.calls.lock().unwrap())
+        }
+        fn job(&self, t: Ticket, cpu_secs: f64, pids: &[u32]) {
+            self.jobs
+                .lock()
+                .unwrap()
+                .insert(t, (cpu_secs, pids.to_vec()));
+        }
+        fn set_client_alive(&self, alive: bool) {
+            self.client_alive
+                .store(alive, std::sync::atomic::Ordering::Relaxed);
         }
     }
-
-    #[test]
-    fn a_job_widens_its_cores_when_the_other_job_ends() {
-        let mut running = vec![job(Kind::Jest, 30, 1.0), job(Kind::Jest, 30, 2.0)];
-        split_cores(&mut running, 30, 32);
-        let (a, b) = (running[0].cpu_mask, running[1].cpu_mask);
-        assert_eq!((a.count_ones(), b.count_ones()), (15, 15));
-        assert_eq!(a & b, 0, "the two jobs get their own cores");
-        assert_eq!((a | b) & 0b11, 0, "cores 0 and 1 stay free");
-        // The second job ends: the next tick gives the first one a core per worker.
-        running.pop();
-        split_cores(&mut running, 30, 32);
-        assert_eq!(running[0].cpu_mask.count_ones(), 30);
-        assert_eq!(running[0].cpu_mask & 1, 0, "core 0 stays free");
-    }
-
-    #[test]
-    fn a_one_worker_job_keeps_one_core_and_the_gate_keeps_none_locked() {
-        let mut running = vec![job(Kind::Jest, 1, 1.0), job(Kind::Gate, 30, 2.0)];
-        split_cores(&mut running, 30, 32);
-        assert_eq!(running[0].cpu_mask.count_ones(), 1);
-        assert_eq!(running[1].cpu_mask, 0);
-    }
-
-    /// Records the pids it is asked to track and the lists it is given to forget.
-    #[derive(Default)]
-    struct Recorder(Mutex<Vec<u32>>, Mutex<Vec<Vec<u32>>>);
     impl ProcCtl for Recorder {
         fn is_alive(&self, _win_pid: u32) -> bool {
             true
         }
-        fn set_tree_priority(&self, _win_pid: u32, _below_normal: bool) {}
-        fn kill_tree(&self, _win_pid: u32) {}
-        fn track(&self, win_pid: u32) {
-            self.0.lock().unwrap().push(win_pid);
+        fn track(&self, t: Ticket, win_pid: u32) {
+            self.log(format!("track {t} {win_pid}"));
+            self.jobs
+                .lock()
+                .unwrap()
+                .entry(t)
+                .or_insert((0.0, vec![win_pid]));
         }
-        fn forget_except(&self, running: &[u32]) {
-            self.1.lock().unwrap().push(running.to_vec());
+        fn hand_over(&self, from: Ticket, to: Ticket, _win_pid: u32) -> bool {
+            self.log(format!("hand_over {from} {to}"));
+            let mut jobs = self.jobs.lock().unwrap();
+            let job = jobs.remove(&from);
+            job.map(|j| jobs.insert(to, j)).is_some()
         }
+        fn limit(&self, t: Ticket, affinity: u64, below_normal: bool) -> bool {
+            self.log(format!("limit {t} {affinity:x} {below_normal}"));
+            true
+        }
+        fn usage(&self, t: Ticket) -> Option<Usage> {
+            self.jobs.lock().unwrap().get(&t).map(|(cpu, pids)| Usage {
+                cpu_secs: *cpu,
+                ram_bytes: 3 << 20,
+                processes: pids.len() as u32,
+                native: true,
+            })
+        }
+        fn members(&self, t: Ticket) -> Vec<u32> {
+            self.jobs
+                .lock()
+                .unwrap()
+                .get(&t)
+                .map(|j| j.1.clone())
+                .unwrap_or_default()
+        }
+        fn client_alive(&self, _t: Ticket) -> bool {
+            self.client_alive.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn kill(&self, t: Ticket) {
+            self.log(format!("kill {t}"));
+        }
+        fn end_job(&self, t: Ticket) {
+            self.log(format!("end_job {t}"));
+        }
+        fn forget(&self, t: Ticket) {
+            self.log(format!("forget {t}"));
+            self.jobs.lock().unwrap().remove(&t);
+        }
+    }
+
+    /// `acquire` without the spacing between load-based grants.
+    fn grant(s: &Shared, req: Request) -> Ticket {
+        s.lock().sched.forget_grant_time();
+        let t = s.acquire(req);
+        assert!(matches!(s.poll(t).0, Poll::Granted { .. }));
+        t
+    }
+
+    /// Releases the ticket, moves every ended job past the leftover grace and ticks.
+    fn release_and_age(s: &Shared, t: Ticket) {
+        assert!(s.release(t, Some(0)));
+        for e in s.lock().ended.iter_mut() {
+            e.ended_at -= LEFTOVER_GRACE_SECS;
+        }
+        s.tick();
+    }
+
+    fn listed(s: &Shared) -> Vec<Ticket> {
+        s.lock().leftovers().map(|e| e.ticket).collect()
+    }
+
+    #[test]
+    fn every_job_but_the_gate_gets_the_same_cores_and_user_mode_lowers_all() {
+        assert_eq!(shared_mask(32), 0xffff_fffc);
+        assert_eq!(shared_mask(64), !0b11);
+        assert_eq!(shared_mask(2), 0);
+        let rec = Arc::new(Recorder::default());
+        let s = state_with(rec.clone());
+        let mask = shared_mask(crate::config::threads());
+        let a = grant(&s, request(Some(11)));
+        let b = grant(&s, request(Some(12)));
+        let calls = rec.took();
+        for t in [a, b] {
+            assert!(
+                calls.contains(&format!("limit {t} {mask:x} false")),
+                "{calls:?}"
+            );
+        }
+        s.tick();
+        let calls = rec.took();
+        assert!(
+            !calls.iter().any(|c| c.starts_with("limit")),
+            "limits are set on a change, not every tick: {calls:?}"
+        );
+        s.set_user_mode(true);
+        s.tick();
+        assert!(rec.took().contains(&format!("limit {a} {mask:x} true")));
+        s.lock().config.cpu_cap = false;
+        s.tick();
+        assert!(rec.took().contains(&format!("limit {b} 0 true")));
+        s.release(a, None);
+        s.release(b, None);
+        {
+            let mut c = s.lock();
+            c.config.cpu_cap = true;
+            c.config.gate_ask_in_user_mode = false;
+        }
+        let mut gate = request(Some(13));
+        gate.kind = Kind::Gate;
+        let g = grant(&s, gate);
+        assert!(rec.took().contains(&format!("limit {g} 0 true")));
+    }
+
+    #[test]
+    fn cores_per_job_are_exact_from_the_first_interval() {
+        let rec = Arc::new(Recorder::default());
+        let s = state_with(rec.clone());
+        let t = s.acquire(request(Some(21)));
+        let since = s.lock().meter[&t].0;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        rec.job(t, 0.5, &[21]);
+        s.tick();
+        let c = s.lock();
+        let now = c.load.history.back().unwrap().t;
+        let l = c.load.per_ticket[&t];
+        assert!(
+            (f64::from(l.cpu) - 0.5 / (now - since)).abs() < 1e-3,
+            "{l:?}"
+        );
+        assert_eq!((l.ram_mb, l.cpu_secs), (3.0, 0.5));
+    }
+
+    #[test]
+    fn a_kill_goes_through_the_job_and_leaves_no_leftover() {
+        let rec = Arc::new(Recorder::default());
+        let s = state_with(rec.clone());
+        let t = s.acquire(request(Some(31)));
+        rec.took();
+        assert!(s.kill(t));
+        assert_eq!(rec.took(), vec![format!("kill {t}"), format!("forget {t}")]);
+        assert!(s.lock().ended.is_empty());
+    }
+
+    #[test]
+    fn leftovers_are_listed_after_the_grace_and_only_a_click_ends_them() {
+        let rec = Arc::new(Recorder::default());
+        let s = state_with(rec.clone());
+        assert!(!s.lock().config.kill_leftovers, "off by default");
+        let a = grant(&s, request(Some(41)));
+        let b = grant(&s, request(Some(51)));
+        rec.job(a, 0.0, &[42]);
+        rec.job(b, 0.0, &[52]);
+        s.release(a, Some(0));
+        s.tick();
+        assert!(listed(&s).is_empty(), "inside the grace");
+        assert!(!s.kill_leftover(a), "not listed yet");
+        release_and_age(&s, b);
+        assert_eq!(listed(&s), vec![a, b]);
+        assert_eq!(s.status_json()["leftovers"][0]["ticket"], a);
+        assert!(!rec.took().iter().any(|c| c.starts_with("end_job")));
+        assert!(s.kill_leftover(a));
+        assert_eq!(
+            rec.took(),
+            vec![format!("end_job {a}"), format!("forget {a}")]
+        );
+        assert!(s.ignore_leftover(b));
+        assert_eq!(
+            rec.took(),
+            vec![format!("limit {b} 0 false"), format!("forget {b}")]
+        );
+        assert!(listed(&s).is_empty() && !s.kill_leftover(b));
+    }
+
+    #[test]
+    fn an_empty_job_is_dropped_at_once() {
+        let rec = Arc::new(Recorder::default());
+        let s = state_with(rec.clone());
+        let t = s.acquire(request(Some(61)));
+        rec.job(t, 1.0, &[]);
+        s.release(t, Some(0));
+        s.tick();
+        assert!(s.lock().ended.is_empty());
+        assert!(rec.took().contains(&format!("forget {t}")));
+    }
+
+    #[test]
+    fn the_opt_in_ends_leftovers_only_of_a_released_job_whose_client_left() {
+        let rec = Arc::new(Recorder::default());
+        let s = state_with(rec.clone());
+        s.lock().config.kill_leftovers = true;
+        rec.set_client_alive(true);
+        let t = s.acquire(request(Some(71)));
+        release_and_age(&s, t);
+        assert_eq!(listed(&s), vec![t], "the client shell still runs");
+        rec.set_client_alive(false);
+        // A lost heartbeat is no release: the work may go on.
+        s.lock().ended[0].reason = EndReason::Stale;
+        s.tick();
+        assert_eq!(listed(&s), vec![t]);
+        assert!(!rec.took().iter().any(|c| c.starts_with("end_job")));
+        s.lock().ended[0].reason = EndReason::Released;
+        s.tick();
+        assert!(rec.took().contains(&format!("end_job {t}")));
+        assert!(s.lock().ended.is_empty());
+    }
+
+    #[test]
+    fn a_job_that_holds_a_waiting_client_is_not_a_leftover() {
+        let rec = Arc::new(Recorder::default());
+        let s = state_with(rec.clone());
+        s.lock().config.kill_leftovers = true;
+        let t = s.acquire(request(Some(81)));
+        rec.job(t, 0.0, &[82]);
+        s.set_paused(true);
+        // A child of that job asks for its own turn.
+        s.acquire(request(Some(82)));
+        release_and_age(&s, t);
+        assert!(listed(&s).is_empty() && !s.kill_leftover(t));
+        assert!(!rec.took().iter().any(|c| c.starts_with("end_job")));
+    }
+
+    #[test]
+    fn the_same_shell_asking_again_takes_over_its_ended_job() {
+        let rec = Arc::new(Recorder::default());
+        let s = state_with(rec.clone());
+        let a = s.acquire(request(Some(91)));
+        s.release(a, Some(0));
+        rec.took();
+        let b = grant(&s, request(Some(91)));
+        let calls = rec.took();
+        assert!(calls.contains(&format!("hand_over {a} {b}")), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.starts_with("track")), "{calls:?}");
+        assert!(s.lock().ended.is_empty());
     }
 
     fn state_with(ctl: Arc<dyn ProcCtl>) -> Shared {
@@ -873,9 +1252,18 @@ mod tests {
     }
 
     fn request(win_pid: Option<u32>) -> Request {
-        let mut r = job(Kind::Jest, 1, 1.0).req;
-        r.win_pid = win_pid;
-        r
+        Request {
+            kind: Kind::Jest,
+            cwd: String::new(),
+            command: "jest".into(),
+            requester: "test".into(),
+            priority: 0,
+            log_glob: None,
+            shell_pid: None,
+            win_pid,
+            requeue_ok: false,
+            requeue_of: None,
+        }
     }
 
     #[test]
@@ -884,10 +1272,10 @@ mod tests {
         let s = state_with(rec.clone());
         let t = s.acquire(request(Some(4242)));
         assert!(matches!(s.poll(t).0, Poll::Granted { .. }));
-        assert_eq!(*rec.0.lock().unwrap(), vec![4242]);
+        assert_eq!(rec.took()[0], format!("track {t} 4242"));
         // No Windows pid (old client or non-Windows shell): nothing to track.
         s.acquire(request(None));
-        assert_eq!(rec.0.lock().unwrap().len(), 1);
+        assert!(rec.took().is_empty());
     }
 
     #[test]
@@ -900,7 +1288,9 @@ mod tests {
             !s.started(t + 99, Some(888), None),
             "an unknown ticket tracks nothing"
         );
-        assert_eq!(*rec.0.lock().unwrap(), vec![777]);
+        let calls = rec.took();
+        assert_eq!(calls[0], format!("track {t} 777"));
+        assert!(calls.iter().all(|c| !c.contains("888")), "{calls:?}");
     }
 
     /// `kill_descendants` stops `native` process trees; it notes whether the ticket was already marked as requeued
@@ -914,9 +1304,7 @@ mod tests {
         fn is_alive(&self, _win_pid: u32) -> bool {
             true
         }
-        fn set_tree_priority(&self, _win_pid: u32, _below_normal: bool) {}
-        fn kill_tree(&self, _win_pid: u32) {}
-        fn kill_descendants(&self, _win_pid: u32) -> usize {
+        fn kill_descendants(&self, _t: Ticket) -> usize {
             let (s, t) = self.state.lock().unwrap().clone().unwrap();
             *self.marked_at_kill.lock().unwrap() = Some(s.lock().sched.is_requeued(t));
             self.native
@@ -961,15 +1349,6 @@ mod tests {
         drop(c);
         assert!(!s.requeue(t + 99), "an unknown ticket is not requeued");
         assert!(!s.lock().sched.is_requeued(t + 99));
-    }
-
-    #[test]
-    fn the_tick_hands_the_running_pids_to_the_job_cleanup() {
-        let rec = Arc::new(Recorder::default());
-        let s = state_with(rec.clone());
-        s.acquire(request(Some(4242)));
-        s.tick();
-        assert_eq!(rec.1.lock().unwrap().last(), Some(&vec![4242]));
     }
 
     #[test]

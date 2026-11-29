@@ -36,7 +36,8 @@ pub struct Config {
     pub idle_minutes: u32,
     pub gate_exclusive: bool,
     pub gate_first: bool,
-    /// Split the cores between the running jobs (not the gate) and lock each job's process tree to its share.
+    /// Keep cores 0 and 1 free: every job but the gate is limited to the other cores. (The name is from when it
+    /// split the cores between the jobs.)
     pub cpu_cap: bool,
     pub heartbeat_timeout_secs: u64,
     /// Empty means `%TEMP%\jt-slots`, the dir the bash file queue uses.
@@ -48,8 +49,10 @@ pub struct Config {
     /// Suites rerun once alone when they are the only failures.
     pub flaky_suites: Vec<String>,
     // Safety and convenience.
-    /// A job with no new PASS/FAIL line for this long is marked stalled.
+    /// A job with almost no CPU use and no log output for this long is marked stalled.
     pub stall_minutes: u32,
+    /// End the processes still running 30 s after their job was released, instead of only listing them.
+    pub kill_leftovers: bool,
     /// Below this free RAM the newest non-gate job is killed and requeued at the head.
     pub ram_kill_free_gb: f32,
     /// Toast when a gate, or any run at least this long, ends.
@@ -98,6 +101,7 @@ impl Default for Config {
             cache_ttl_hours: 24,
             flaky_suites: vec!["rate-limit/api-v1-edge-and-parser-select".into()],
             stall_minutes: 10,
+            kill_leftovers: false,
             ram_kill_free_gb: 2.0,
             toast_min_minutes: 5,
             night_window_enabled: false,
@@ -217,6 +221,17 @@ mod tests {
         cfg.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap().port, 4711);
         assert!(!dir.join("config.toml.new").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_core_switch_still_loads_and_leftovers_are_only_listed_by_default() {
+        let dir = scratch("leftovers");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "cpu_cap = false\n").unwrap();
+        let c = Config::load(&path).unwrap();
+        assert!(!c.cpu_cap && !c.kill_leftovers);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

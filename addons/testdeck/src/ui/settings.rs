@@ -46,7 +46,8 @@ pub(crate) fn show(ui: &mut Ui, st: &mut State, current: &Config, shared: &Share
             flag(ui, "Start extra jobs on an idle PC", "While jobs wait and the CPU average is under half of the CPU limit, start up to as many extra jobs as there are slots, one per 20 s (not --rdb jobs, not in user mode, not while a gate waits)", &mut d.idle_boost);
             flag(ui, "Gate waits for the whole PC", "A gate job starts only when nothing else runs", &mut d.gate_exclusive);
             flag(ui, "Gate goes first", "Gate jobs jump the queue", &mut d.gate_first);
-            flag(ui, "Split cores between jobs", "Locks each job (not the gate) to its own cores: a core per worker, or a share of the budget when more jobs run", &mut d.cpu_cap);
+            flag(ui, "Keep cores 0 and 1 free", "Every job but the gate runs on the other cores, so Windows and your own work keep one physical core", &mut d.cpu_cap);
+            flag(ui, "End leftover processes", "Processes still running 30 s after their job ended its turn are ended once its shell is gone; off only lists them on Overview", &mut d.kill_leftovers);
         });
         section(ui, "limits", "Load limits", |ui| {
             pct(ui, "CPU limit", "New jobs wait while the 10 s CPU average is above this", &mut d.cpu_threshold);
@@ -78,7 +79,7 @@ pub(crate) fn show(ui: &mut Ui, st: &mut State, current: &Config, shared: &Share
             num(ui, "Cache lifetime", "A stored result older than this is dropped", &mut d.cache_ttl_hours, 1..=720, " h");
         });
         section(ui, "safety", "Safety", |ui| {
-            num(ui, "Stalled after", "A job with no new PASS or FAIL line for this long is marked stalled and offered a kill", &mut d.stall_minutes, 1..=240, " min");
+            num(ui, "Stalled after", "A job that uses almost no CPU and writes no log for this long is marked stalled and offered a kill", &mut d.stall_minutes, 1..=240, " min");
             gb(ui, "Kill below free RAM", "Below this the newest job that is not a gate is stopped and put back at the head of the queue", &mut d.ram_kill_free_gb);
             num(ui, "Toast after", "A toast shows when a gate, or any run at least this long, ends", &mut d.toast_min_minutes, 0..=240, " min");
             flag(ui, "Ask before a gate in user mode", "A toast with Allow or Later; Later waits 30 minutes", &mut d.gate_ask_in_user_mode);

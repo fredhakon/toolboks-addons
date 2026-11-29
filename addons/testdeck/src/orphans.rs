@@ -1,8 +1,7 @@
-//! Orphan finder: node processes running jest, tsc or next, and tsc.exe, that belong to no running ticket's
-//! process tree and whose parent process is gone. It only lists them; a kill is always a user's click (never
+//! Orphan finder: node processes running jest, tsc or next, and tsc.exe, that are in no ticket's job object (running,
+//! or ended and still held) and whose parent process is gone. It only lists them; a kill is always a user's click (never
 //! automatic), and it re-checks that the process is still the same orphan first.
 use crate::state::AppState;
-use crate::winproc::tree;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,22 +19,33 @@ pub struct Orphan {
 
 /// Lists the orphans, oldest first. Takes a full process snapshot, so call it off the UI thread.
 pub fn scan(s: &AppState) -> Vec<Orphan> {
-    let roots: Vec<u32> = s
-        .lock()
-        .sched
-        .running
-        .iter()
-        .filter_map(|r| r.req.win_pid)
-        .collect();
+    let (tickets, roots) = {
+        let c = s.lock();
+        let ended = c.ended.iter().map(|e| e.ticket);
+        let tickets: Vec<_> = c
+            .sched
+            .running
+            .iter()
+            .map(|r| r.ticket)
+            .chain(ended)
+            .collect();
+        let roots: Vec<u32> = c
+            .sched
+            .running
+            .iter()
+            .filter_map(|r| r.req.win_pid)
+            .collect();
+        (tickets, roots)
+    };
     let mut sys = System::new();
     let kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
     let procs = sys.processes();
-    let pairs: Vec<(u32, u32)> = procs
+    let mut owned: HashSet<u32> = tickets
         .iter()
-        .filter_map(|(pid, p)| p.parent().map(|pp| (pid.as_u32(), pp.as_u32())))
+        .flat_map(|&t| s.proc_ctl.members(t))
         .collect();
-    let owned: HashSet<u32> = roots.iter().flat_map(|&r| tree(r, &pairs)).collect();
+    owned.extend(roots);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -86,7 +96,7 @@ pub fn kill(s: &AppState, pid: u32, start_unix: u64) -> bool {
         .iter()
         .any(|o| o.pid == pid && o.start_unix == start_unix);
     if still {
-        s.proc_ctl.kill_tree(pid);
+        s.proc_ctl.kill_pid_tree(pid);
     }
     still
 }

@@ -8,7 +8,7 @@ This PC runs a machine-wide queue for heavy work. It applies to every agent (Cla
 - Never run these commands raw, and never run several of them in parallel to get around the queue.
 
 What the output lines mean:
-- `queue: waiting in Testdeck, position P, ...` or `queue: waiting for a free test slot`: your job waits for its
+- `queue: waiting in Testdeck, position P, ...` or another `queue: waiting ...` line: your job waits for its
   turn. This is normal. Wait; do not cancel and retry.
 - `testdeck: request cancelled in the Testdeck queue`: the owner cancelled it. Do not retry unless asked.
 - `testdeck: lost the broker while waiting; using the file queue`: Testdeck stopped; the old file queue takes over.

@@ -45,7 +45,7 @@ pub(crate) fn show(ui: &mut Ui, st: &mut State, snap: &Snapshot, shared: &Shared
     open_lanes
 }
 
-fn column(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
+pub(super) fn column(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
     ui.allocate_ui_with_layout(vec2(width, 10.0), Layout::top_down(Align::Min), |ui| {
         ui.set_width(width);
         ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
@@ -409,23 +409,7 @@ fn waiting(ui: &mut Ui, q: &QueueRow, shared: &Shared) {
     job_row(
         ui,
         |ui| {
-            // Reordering lives in the menu of the name, so the row stays as dense as the others.
-            ui.add(
-                egui::Label::new(theme::mono(&q.requester).color(TEXT))
-                    .truncate()
-                    .sense(Sense::click()),
-            )
-            .on_hover_text("Right-click to move it in the queue")
-            .context_menu(|ui| {
-                if ui.button("Move up").clicked() {
-                    shared.move_ticket(q.ticket, true);
-                    ui.close();
-                }
-                if ui.button("Move down").clicked() {
-                    shared.move_ticket(q.ticket, false);
-                    ui.close();
-                }
-            });
+            ui.add(egui::Label::new(theme::mono(&q.requester).color(TEXT)).truncate());
             ui.label(
                 RichText::new(kind_line)
                     .small()
@@ -445,6 +429,19 @@ fn waiting(ui: &mut Ui, q: &QueueRow, shared: &Shared) {
             if theme::clicked(ui, &b, ("cancel", q.ticket)) {
                 shared.cancel(q.ticket);
             }
+            ui.horizontal(|ui| {
+                for (text, up) in [("Up", true), ("Down", false)] {
+                    let hover = format!(
+                        "Moves job {} {} in the queue",
+                        q.ticket,
+                        text.to_lowercase()
+                    );
+                    let b = ui.small_button(text).on_hover_text(hover);
+                    if theme::clicked(ui, &b, (text, q.ticket)) {
+                        shared.move_ticket(q.ticket, up);
+                    }
+                }
+            });
         },
     );
 }

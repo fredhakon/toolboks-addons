@@ -329,6 +329,10 @@ pub struct Core {
     /// What the guard did, newest first: (local minutes of the day, message).
     pub guard_log: VecDeque<(u32, String)>,
     pub cache_stats: CacheStats,
+    /// Local minutes of the day of the last request a script sent.
+    pub script_seen: Option<u32>,
+    /// The last automatic `jt-*` cleanup: (local minutes of the day, folders removed, bytes freed).
+    pub jt_cleaned: Option<(u32, usize, u64)>,
     /// The tray toggle.
     pub user_mode_manual: bool,
     pub idle_secs: Option<u64>,
@@ -590,6 +594,8 @@ impl AppState {
             ribbon: VecDeque::new(),
             guard_log: VecDeque::new(),
             cache_stats: CacheStats::default(),
+            script_seen: None,
+            jt_cleaned: None,
             user_mode_manual: false,
             idle_secs: deps.idle.idle_secs(),
             foreign_busy: mirror.foreign_busy(),
@@ -772,13 +778,6 @@ impl AppState {
     /// Moves a queued request one place up or down.
     pub fn move_ticket(&self, t: Ticket, up: bool) -> bool {
         self.with_admit(|c, _| c.sched.move_ticket(t, up))
-    }
-
-    pub fn set_priority(&self, t: Ticket, priority: i32) -> bool {
-        self.with_admit(|c, _| {
-            let gate_first = c.config.gate_first;
-            c.sched.set_priority(t, priority, gate_first)
-        })
     }
 
     pub fn set_paused(&self, paused: bool) {

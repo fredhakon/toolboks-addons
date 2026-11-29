@@ -15,6 +15,9 @@ pub struct Orphan {
     pub start_unix: u64,
     pub age_secs: u64,
     pub cmd: String,
+    pub ram_mb: f32,
+    /// The folder name of its working directory; empty when it cannot be read.
+    pub worktree: String,
 }
 
 /// Lists the orphans, oldest first. Takes a full process snapshot, so call it off the UI thread.
@@ -38,7 +41,10 @@ pub fn scan(s: &AppState) -> Vec<Orphan> {
         (tickets, roots)
     };
     let mut sys = System::new();
-    let kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
+    let kind = ProcessRefreshKind::nothing()
+        .with_cmd(UpdateKind::Always)
+        .with_cwd(UpdateKind::Always)
+        .with_memory();
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
     let procs = sys.processes();
     let mut owned: HashSet<u32> = tickets
@@ -82,6 +88,11 @@ pub fn scan(s: &AppState) -> Vec<Orphan> {
                 start_unix: start,
                 age_secs: now.saturating_sub(start),
                 cmd,
+                ram_mb: p.memory() as f32 / (1024.0 * 1024.0),
+                worktree: p
+                    .cwd()
+                    .and_then(|d| d.file_name())
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
             })
         })
         .collect();

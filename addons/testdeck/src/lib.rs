@@ -40,12 +40,11 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// The files the standalone Testdeck kept in `%APPDATA%\testdeck`.
-const LEGACY_FILES: [&str; 7] = [
+const LEGACY_FILES: [&str; 6] = [
     "config.toml",
     "history.db",
     "history.db-wal",
     "history.db-shm",
-    "install-log.json",
     "cache.db",
     "known-red.txt",
 ];
@@ -159,11 +158,11 @@ fn start() -> anyhow::Result<Core> {
     // The usual durations, read once; every job that ends is added in memory.
     let stats = history.job_averages();
     shared.lock().job_stats = stats;
-    // Every 30 minutes: the automatic jest folder cleanup, when the config turns it on (off by default).
+    // Every 30 minutes: the automatic jest folder cleanup (old run folders on by default, the cache cap off).
     let (s, h) = (shared.clone(), history.clone());
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(30 * 60));
-        if let Some(o) = folders::auto_clean(&s, h.job_paths()) {
+        if let Some(o) = folders::auto_clean(&s, &std::env::temp_dir(), h.job_paths()) {
             if !o.removed.is_empty() || !o.failed.is_empty() {
                 eprintln!(
                     "testdeck: disk cleanup freed {} MB in {} folders, {} kept or failed",

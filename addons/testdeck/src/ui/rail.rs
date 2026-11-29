@@ -303,11 +303,7 @@ fn since_start(ui: &mut Ui, snap: &Snapshot) {
     let c = snap.cache;
     card(ui, |ui| {
         theme::title(ui, "Since Testdeck started");
-        let answered = c.hits + c.joined;
-        let rate = match answered + c.misses {
-            0 => String::new(),
-            all => format!(", hit rate {} %", answered * 100 / all),
-        };
+        let rate = hit_rate(c).map_or(String::new(), |r| format!(", hit rate {r} %"));
         ui.label(format!(
             "{} runs from cache, {} joined a twin{rate}",
             c.hits, c.joined
@@ -321,4 +317,10 @@ fn since_start(ui: &mut Ui, snap: &Snapshot) {
             ui.add(egui::Label::new(RichText::new(line).small().color(TEXT2)).wrap());
         }
     });
+}
+
+/// Percent of the cache questions answered without a run; None before the first one.
+pub(super) fn hit_rate(c: crate::state::CacheStats) -> Option<u32> {
+    let answered = c.hits + c.joined;
+    (answered * 100).checked_div(answered + c.misses)
 }

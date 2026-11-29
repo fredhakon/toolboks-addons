@@ -30,7 +30,8 @@ It schedules by the real load of one PC across many agents' worktrees, and it kn
 ## Capabilities and Constraints
 
 - Owner decisions (2026-11-29): one big release (1.0.0) carries the full redesign together with the new process model, admission by load and the DB lanes view.
-- Pages the owner uses: Overview, DB lanes, Orphans, Disk, AI setup, Settings. History and Agents are not used. The redesign merges them into four pages: Overview, DB lanes, Cleanup (orphans, leftovers, jest folders), Settings (with AI setup).
+- Four pages: Overview, DB lanes, Cleanup (leftovers, orphans, jest folders), Settings (with AI setup). History and Agents were not used and are gone.
+- The scripts agents run belong to the claude-team-setup repository. The add-on writes nothing under `~/.claude`.
 - Keep a thin ribbon of recently finished jobs; drop the slot timeline.
 - Leftover processes after a job: shown, killed only on request; automatic kill is an opt-in setting.
 - Keep the result cache and show its hit rate.

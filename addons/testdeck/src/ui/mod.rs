@@ -1,7 +1,9 @@
 //! The Testdeck pages. Each frame copies what it draws out of the core in one short lock (`Snapshot`) and draws from
 //! the copy. A frame is asked for on a state change, once a second while a job runs or waits or a lane starts, and every
-//! five seconds (the lane poll) while an idle Overview or DB lanes page shows.
+//! five seconds (the lane poll) while an idle Overview or DB lanes page shows. An idle Cleanup page wakes for its
+//! next scan.
 mod ai;
+mod cleanup;
 mod disk;
 mod lanes;
 mod lists;
@@ -25,6 +27,7 @@ use std::time::Duration;
 const OVERVIEW_PAGE: usize = 0;
 const LANES_PAGE: usize = 1;
 const CLEANUP_PAGE: usize = 2;
+const SETTINGS_PAGE: usize = 3;
 /// How often an idle live page redraws: the rate of the lane poll.
 const IDLE_REPAINT: Duration = Duration::from_secs(5);
 
@@ -86,6 +89,10 @@ pub(crate) struct Snapshot {
     pub cache: CacheStats,
     pub lanes: crate::lanes::Snapshot,
     pub config: Config,
+    /// Local minutes of the day of the last request a script sent.
+    pub script_seen: Option<u32>,
+    /// The last automatic `jt-*` cleanup: (local minutes, folders, bytes).
+    pub jt_cleaned: Option<(u32, usize, u64)>,
     /// The gate waiting for Allow / Later, with its requester.
     pub gate_asking: Option<(Ticket, String)>,
 }
@@ -166,6 +173,8 @@ impl Hub {
             cache: c.cache_stats,
             lanes,
             config: c.config.clone(),
+            script_seen: c.script_seen,
+            jt_cleaned: c.jt_cleaned,
             gate_asking,
         }
     }
@@ -180,7 +189,6 @@ pub struct TestdeckApp {
     orphans: orphans::State,
     disk: disk::State,
     lanes: lanes::State,
-    ai: ai::State,
 }
 
 impl TestdeckApp {
@@ -193,7 +201,6 @@ impl TestdeckApp {
             orphans: orphans::State::default(),
             disk: disk::State::default(),
             lanes: lanes::State::default(),
-            ai: ai::State::default(),
         }
     }
 
@@ -238,33 +245,47 @@ impl TestdeckApp {
             }
             LANES_PAGE => lanes::show(ui, &mut self.lanes, &snap, shared),
             CLEANUP_PAGE => {
-                // shortcut: the two former pages stacked, each with its own scroll; phase 4b redesigns Cleanup.
-                stacked(ui, 0.4, |ui| orphans::show(ui, &mut self.orphans, shared));
-                disk::show(
+                if cleanup::show(
                     ui,
+                    &mut self.orphans,
                     &mut self.disk,
+                    &snap,
                     shared,
                     &hub.history,
-                    snap.config.disk_limit_gb,
-                );
+                ) {
+                    self.go_to = Some(SETTINGS_PAGE);
+                    ui.ctx().request_repaint();
+                }
             }
-            _ => {
-                // shortcut: as Cleanup, until phase 4b.
-                stacked(ui, 0.4, |ui| ai::show(ui, &mut self.ai, shared));
-                settings::show(ui, &mut self.settings, &snap.config, shared);
-            }
+            _ => settings::show(ui, &mut self.settings, &snap, shared),
         }
     }
 }
 
-/// The upper part of a page that holds two former pages: `share` of the height, then a line.
-fn stacked(ui: &mut egui::Ui, share: f32, add: impl FnOnce(&mut egui::Ui)) {
-    let size = egui::vec2(ui.available_width(), ui.available_height() * share);
-    ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
-        ui.set_min_size(size);
-        ui.push_id("upper", add);
+/// A page's name and what it is for.
+fn page_header(ui: &mut egui::Ui, title: &str, about: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 14.0;
+        ui.heading(title);
+        ui.label(RichText::new(about).color(theme::TEXT2));
     });
-    ui.separator();
+    ui.add_space(8.0);
+}
+
+/// The next frame of a page that scans in the background: in a second while a scan runs, else when the next one is
+/// due.
+fn wake_for_scan(ui: &egui::Ui, busy: bool, last: Option<std::time::Instant>, every: Duration) {
+    let second = Duration::from_secs(1);
+    let wait = match last {
+        Some(t) if !busy => every.saturating_sub(t.elapsed()).max(second),
+        _ => second,
+    };
+    ui.ctx().request_repaint_after(wait);
+}
+
+/// "15:41" from local minutes after midnight.
+fn hhmm(minutes: u32) -> String {
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 /// Applies the Toolboks look (fonts, text sizes, spacing, colours) the first time the add-on draws. The add-on runs in
@@ -304,10 +325,6 @@ pub(crate) fn clock(secs: f64) -> String {
     }
 }
 
-pub(crate) fn ok_color(_ui: &egui::Ui) -> egui::Color32 {
-    theme::ok_color()
-}
-
 /// The command without its gate script prefix: `bash /c/Users/x/.claude/gate/jt.sh --rdb a.test.ts` shows as
 /// `--rdb a.test.ts`, so cards that all start the same way tell apart. Other text comes back as it is.
 pub(crate) fn strip_gate_script(text: &str) -> &str {
@@ -325,26 +342,12 @@ pub(crate) fn strip_gate_script(text: &str) -> &str {
     text
 }
 
-/// Monospace command on one line, cut at `max_w`, without the gate script prefix; the full text shows on hover.
-pub(crate) fn command_label(ui: &mut egui::Ui, text: &str, max_w: f32) {
-    ui.scope(|ui| {
-        ui.set_max_width(max_w);
-        ui.add(
-            egui::Label::new(
-                RichText::new(strip_gate_script(text))
-                    .monospace()
-                    .size(11.0)
-                    .color(theme::TEXT2),
-            )
-            .truncate(),
-        )
-        .on_hover_text(text);
-    });
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{clock, strip_gate_script, TestdeckApp, CLEANUP_PAGE, LANES_PAGE, OVERVIEW_PAGE};
+    use super::{
+        clock, strip_gate_script, TestdeckApp, CLEANUP_PAGE, LANES_PAGE, OVERVIEW_PAGE,
+        SETTINGS_PAGE,
+    };
     use crate::lanes::{Lane, Status};
     use crate::scheduler::{Kind, Queued, Request, Running};
     use crate::state::{AppState, Deps, Done, JobLoad, Leftover, Outcome, Shared};
@@ -493,7 +496,7 @@ mod tests {
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(width, 2400.0),
+                    egui::vec2(width, 6000.0),
                 )),
                 time: Some(f64::from(frame) * 10.0),
                 ..Default::default()
@@ -525,16 +528,186 @@ mod tests {
             crate::PAGES,
             ["Overview", "DB lanes", "Cleanup", "Settings"]
         );
-        let (mut app, _) = app();
+    }
+
+    /// A scratch temp folder with one jest cache and one young run folder, and a scratch `.claude` with one script:
+    /// the two pages never read the real ones in a test.
+    fn scratch(app: &mut TestdeckApp, tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("td-ui-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for folder in ["temp/jest_cache", &format!("temp/jt-4000000000-{now}")] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+            std::fs::write(dir.join(folder).join("f"), [0u8; 2048]).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("claude/gate")).unwrap();
+        std::fs::write(dir.join("claude/gate/jt.sh"), "x").unwrap();
+        std::fs::write(dir.join("claude/gate/testdeck-client.sh"), "x").unwrap();
+        app.disk.temp = Some(dir.join("temp"));
+        app.settings.ai.dirs = Some(crate::integration::Dirs {
+            gate: dir.join("claude/gate"),
+            claude: dir.join("claude"),
+        });
+        dir
+    }
+
+    /// Draws until `ready`: the background reads of a page have arrived.
+    fn draw_when(
+        app: &mut TestdeckApp,
+        page: usize,
+        width: f32,
+        ready: fn(&TestdeckApp) -> bool,
+    ) -> (String, Duration) {
         let ctx = egui::Context::default();
-        has(
-            &draw(&mut app, &ctx, CLEANUP_PAGE, 1000.0).0,
-            &["Orphans", "Disk"],
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let drawn = draw(app, &ctx, page, width);
+            if ready(app) {
+                return draw(app, &ctx, page, width);
+            }
+            assert!(std::time::Instant::now() < deadline, "the read never ended");
+            std::thread::yield_now();
+            drop(drawn);
+        }
+    }
+
+    #[test]
+    fn the_cleanup_page_lists_leftovers_orphans_and_jest_folders() {
+        let (mut app, shared) = app();
+        let dir = scratch(&mut app, "cleanup");
+        busy(&shared);
+        app.orphans.seed(vec![crate::orphans::Orphan {
+            pid: 41288,
+            name: "node.exe".into(),
+            start_unix: 0,
+            age_secs: 8045,
+            cmd: "jest-worker/processChild.js".into(),
+            ram_mb: 420.0,
+            worktree: "wB461".into(),
+        }]);
+        assert!(!shared.lock().config.kill_leftovers, "off by default");
+        for width in [1200.0, 420.0] {
+            let drawn = draw_when(&mut app, CLEANUP_PAGE, width, |a| a.disk.ready()).0;
+            has(
+                &drawn,
+                &[
+                    "Cleanup",
+                    "Leftovers",
+                    "End leftovers 30 s after their job ends",
+                    "849",
+                    "wB466",
+                    "ended",
+                    "3 processes",
+                    "1.4 GB",
+                    "Kill",
+                    "Ignore",
+                    "Orphans",
+                    "Scanned 15:41",
+                    "Scan now",
+                    "41288",
+                    "node.exe",
+                    "420 MB",
+                    "2:14:05",
+                    "wB461",
+                    "Jest folders",
+                    "of the 20 GB limit",
+                    "Refresh",
+                    "Clean up",
+                    "jest caches 2 KB",
+                    "jt-* run folders 2 KB",
+                    "jest_cache",
+                    "jt-* (newer than 1 day)",
+                    "Kept: other scripts read result.json",
+                    "Automatic: jt-* folders older than 1 day are removed every 30 min.",
+                    "Off: keep jest caches under 10 GB, oldest unused first.",
+                    "Change in Settings",
+                ],
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_idle_cleanup_page_wakes_for_its_next_scan_and_not_every_frame() {
+        let (mut app, _) = app();
+        let dir = scratch(&mut app, "wake");
+        app.orphans.seed(Vec::new());
+        let delay = draw_when(&mut app, CLEANUP_PAGE, 1000.0, |a| a.disk.ready()).1;
+        assert!(
+            delay > Duration::from_secs(1) && delay <= Duration::from_secs(30),
+            "{delay:?}"
         );
-        has(
-            &draw(&mut app, &ctx, 3, 1000.0).0,
-            &["AI setup", "Scheduling"],
-        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_settings_page_has_the_designs_cards_and_the_script_check() {
+        let (mut app, shared) = app();
+        let dir = scratch(&mut app, "settings");
+        busy(&shared);
+        shared.lock().script_seen = Some(15 * 60 + 42);
+        // The suite lists read known-red.txt beside config.toml.
+        shared.lock().config_path = Some(dir.join("config.toml"));
+        for width in [1400.0, 420.0] {
+            let drawn = draw_when(&mut app, SETTINGS_PAGE, width, |a| a.settings.ai.ready()).0;
+            has(
+                &drawn,
+                &[
+                    "Changes apply at once and are saved to config.toml.",
+                    "Test load",
+                    "Preset",
+                    "Cores kept for you",
+                    "Start new jobs below CPU",
+                    "RAM reserve",
+                    "Workers per jest run, at most",
+                    "Using the PC",
+                    "Detect PC use",
+                    "Input counts for",
+                    "In user mode keep free",
+                    "Gates",
+                    "Gate waits for the whole PC",
+                    "Gate goes first",
+                    "Ask before a gate in user mode",
+                    "Gates only at night",
+                    "Guards",
+                    "Stop the newest job below",
+                    "Mark stalled after",
+                    "Release a silent job after",
+                    "End leftovers automatically",
+                    "Cache",
+                    "Reuse results of identical runs",
+                    "14 answered, 6 joined a twin. Hit rate 50 %.",
+                    "Keep a result for",
+                    "Disk",
+                    "Warn when jest folders pass",
+                    "Remove jt-* folders older than 1 day",
+                    "Keep jest caches under",
+                    "Broker",
+                    "Port",
+                    "Suite lists",
+                    "AI setup",
+                    "Check again",
+                    "gate/jt.sh",
+                    "Present",
+                    "gate/heavy.sh",
+                    "Missing",
+                    "Older than the broker",
+                    "Sends no job label.",
+                    "hooks/test-queue-wrap.js",
+                    "Last request from a script",
+                    "15:42",
+                    "Copy CLAUDE.md lines",
+                    "Gate folder",
+                ],
+            );
+            for gone in ["Install", "Roll back", "slot"] {
+                assert!(!drawn.contains(gone), "{gone:?} is drawn:\n{drawn}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -562,6 +735,7 @@ mod tests {
                     "1, top starts first",
                     "Needs 3.0 GB free above the reserve; 2.8 GB is free.",
                     "Cancel",
+                    "Up\nDown",
                     "Leftovers: wB466, ticket 849",
                     "3 processes still run and hold 1.4 GB.",
                     "Kill",

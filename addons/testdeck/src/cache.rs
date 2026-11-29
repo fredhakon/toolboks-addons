@@ -1,6 +1,6 @@
 //! jt.sh result cache and dedupe (phase 2 feature 1). jt.sh computes the key in bash (its arguments, cwd,
 //! `git rev-parse HEAD` and a hash of `git diff HEAD` plus the untracked files under the cwd) before it takes a
-//! slot, so a hit needs no slot. Entries live in `cache.db` in the data folder; the claims of runs in progress live
+//! turn, so a hit needs no turn. Entries live in `cache.db` in the data folder; the claims of runs in progress live
 //! in memory only. Answers are plain text (the bash client has no `jq`): the first line is the status word.
 use crate::broker::LONG_POLL;
 use crate::state::Shared;

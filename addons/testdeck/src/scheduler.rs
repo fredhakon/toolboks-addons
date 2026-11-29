@@ -688,15 +688,6 @@ impl Scheduler {
         self.queue.swap(i, j);
         true
     }
-
-    /// Changes a queued ticket's priority and re-sorts it by the queue rule.
-    pub fn set_priority(&mut self, t: Ticket, priority: i32, gate_first: bool) -> bool {
-        let Some(i) = self.index(t) else { return false };
-        let mut q = self.queue.remove(i);
-        q.req.priority = priority;
-        self.insert(q, gate_first);
-        true
-    }
 }
 
 #[cfg(test)]

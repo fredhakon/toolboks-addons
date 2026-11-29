@@ -124,7 +124,7 @@ fn read_new(st: &mut LogState) {
     st.offset += end as u64 + 1;
     for line in String::from_utf8_lossy(&buf[..end]).lines() {
         let line = strip_ansi(line);
-        // testdeck-sequencer.js prints how many suites this run has before the first one starts.
+        // testdeck-sequencer.js (claude-team-setup) prints how many suites this run has before the first one starts.
         if let Some(n) = line
             .strip_prefix("testdeck: suites ")
             .and_then(|n| n.trim().parse().ok())

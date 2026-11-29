@@ -9,11 +9,18 @@ pub(crate) use tb::{AMBER, BORDER, GREEN, RED, TEXT};
 pub(crate) const PANEL: Color32 = tb::PANEL_BG;
 /// Secondary text: the muted tone of Toolboks.
 pub(crate) const TEXT2: Color32 = tb::MUTED;
+/// Jest caches in the disk bar; the run folders beside them use `LANES`, the dim tone.
+pub(crate) const CACHES: Color32 = tb::DATA_MEMORY;
 /// The unfilled part of a bar.
 pub(crate) const TRACK: Color32 = tb::BORDER;
 /// Machine rail: all test jobs in the RAM split, the lanes' mysqld, and other programs.
 pub(crate) const JOBS: Color32 = tb::DATA_DISK;
-pub(crate) const LANES: Color32 = tb::DATA_SECOND;
+/// Dimmer than the muted tone, which "other" kinds and "other programs" use: the legend keeps them apart.
+pub(crate) const LANES: Color32 = Color32::from_rgb(
+    (tb::MUTED.r() as u16 * 2 / 3) as u8,
+    (tb::MUTED.g() as u16 * 2 / 3) as u8,
+    (tb::MUTED.b() as u16 * 2 / 3) as u8,
+);
 pub(crate) const OTHER: Color32 = tb::MUTED;
 
 pub(crate) fn kind_color(kind: &str) -> Color32 {
@@ -24,10 +31,6 @@ pub(crate) fn kind_color(kind: &str) -> Color32 {
         "tsc" => tb::DATA_GPU,
         _ => tb::DATA_SECOND,
     }
-}
-
-pub(crate) fn ok_color() -> Color32 {
-    GREEN
 }
 
 /// Headings and names.

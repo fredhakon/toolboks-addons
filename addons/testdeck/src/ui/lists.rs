@@ -1,6 +1,6 @@
-//! The two suite lists, edited as plain text: flaky suites (part of the config, saved with Settings' Apply) and the
+//! The two suite lists, edited as plain text: flaky suites (part of the config, saved as the rest of Settings) and the
 //! known-red list (`known-red.txt` in the data folder, saved on its own).
-use super::ok_color;
+use super::theme;
 use crate::state::Shared;
 use egui::Ui;
 use std::path::Path;
@@ -32,10 +32,10 @@ fn parse(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// One suite path or fragment per line; the list is `d.flaky_suites` of the Settings draft.
+/// One suite path or fragment per line; the list is `flaky_suites` of the config.
 pub(crate) fn flaky(ui: &mut Ui, st: &mut State, list: &mut Vec<String>) {
     ui.label(egui::RichText::new("Flaky suites").strong());
-    ui.weak("A run whose only failures are listed here reruns them once alone. One path or fragment per line. Saved with Apply.");
+    ui.weak("A run whose only failures are listed here reruns them once alone. One path or fragment per line. Saved as you type.");
     // A draft that changed from outside (Revert) wins over the text; typing keeps both equal.
     if parse(&st.flaky_text) != *list {
         st.flaky_text = list.join("\n");
@@ -63,7 +63,7 @@ pub(crate) fn known_red(ui: &mut Ui, st: &mut State, shared: &Shared) {
         .desired_width(f32::INFINITY);
     ui.add(edit);
     let dirty = k.text != k.on_disk;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.add_enabled(dirty, egui::Button::new("Save")).clicked() {
             k.note = Some(save(k, &path));
         }
@@ -79,14 +79,14 @@ pub(crate) fn known_red(ui: &mut Ui, st: &mut State, shared: &Shared) {
                 ui.colored_label(ui.visuals().error_fg_color, e.as_str());
             }
             Some(Ok(m)) if !dirty => {
-                ui.colored_label(ok_color(ui), m.as_str());
+                ui.colored_label(theme::GREEN, m.as_str());
             }
             _ if dirty => {
                 ui.weak("Unsaved changes");
             }
             _ => {}
         }
-        ui.weak(path.display().to_string());
+        ui.add(egui::Label::new(egui::RichText::new(path.display().to_string()).weak()).wrap());
     });
 }
 

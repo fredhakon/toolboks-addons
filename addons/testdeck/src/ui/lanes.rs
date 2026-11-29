@@ -18,6 +18,28 @@ const TWO_COLUMNS: f32 = 700.0;
 /// Bars of the CPU history; the 30 minutes of samples are averaged into them.
 const HISTORY_BARS: usize = 60;
 
+/// Opens the log in notepad; a missing file is reported, as notepad would offer to create it.
+fn open_log(log: &std::path::Path) -> Result<(), String> {
+    if !log.is_file() {
+        return Err(format!("No log file at {}", log.display()));
+    }
+    std::process::Command::new("notepad.exe")
+        .arg(log)
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("Could not open the log: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_missing_log_is_reported_and_nothing_is_started() {
+        let gone = std::env::temp_dir().join("testdeck-no-such-lane.log");
+        let said = super::open_log(&gone).unwrap_err();
+        assert!(said.starts_with("No log file at"), "{said}");
+    }
+}
+
 pub(crate) fn show(ui: &mut Ui, st: &mut State, snap: &Snapshot, shared: &Shared) {
     let now = shared.now();
     let lanes = &snap.lanes;
@@ -274,11 +296,7 @@ fn buttons(ui: &mut Ui, st: &mut State, l: &Lane, i: usize, now: f64, shared: &S
                 .button("Open log")
                 .on_hover_text(log.display().to_string());
             if theme::clicked(ui, &open, ("lane-log", i)) {
-                st.error = std::process::Command::new("notepad.exe")
-                    .arg(log)
-                    .spawn()
-                    .err()
-                    .map(|e| format!("Could not open the log: {e}"));
+                st.error = open_log(log).err();
             }
         }
     });

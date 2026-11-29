@@ -40,8 +40,15 @@ pub fn router(shared: Shared) -> Router {
             "/known_red",
             get(crate::known_red::get).post(crate::known_red::add),
         )
+        .layer(middleware::from_fn_with_state(shared.clone(), seen))
         .layer(middleware::from_fn(loopback_only))
         .with_state(shared)
+}
+
+/// Notes when a script last asked for something; the AI setup section shows it.
+async fn seen(State(s): State<Shared>, req: HttpRequest, next: Next) -> Response {
+    s.lock().script_seen = Some(crate::winproc::local_minutes());
+    next.run(req).await
 }
 
 async fn loopback_only(
@@ -231,7 +238,7 @@ async fn resume(State(s): State<Shared>) -> Response {
     ok(true)
 }
 
-/// `GET /orphans`: the same list as the Orphans tab (a process snapshot, so off the async workers).
+/// `GET /orphans`: the same list as the Orphans section of Cleanup (a process snapshot, so off the async workers).
 async fn orphans_list(State(s): State<Shared>) -> Json<Value> {
     let rows = tokio::task::spawn_blocking(move || crate::orphans::scan(&s))
         .await
@@ -406,6 +413,7 @@ mod tests {
             let r = post_json(port, "/acquire", old);
             assert!(r.contains(r#""status":"granted""#), "{r}");
             assert_eq!(log(&s).as_deref(), Some("jt-1-*"));
+            assert!(s.lock().script_seen.is_some(), "a script was heard");
             let t = s.lock().sched.running[0].ticket;
             let body =
                 format!(r#"{{"ticket":{t},"log_glob":"jt-2-*","log_path":"C:/a/jest.log"}}"#);

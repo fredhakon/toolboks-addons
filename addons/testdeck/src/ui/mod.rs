@@ -218,7 +218,7 @@ impl Polled {
 
 /// The progress of one running job, the same for the card and the timeline block.
 pub(crate) struct Bar {
-    /// None: neither a suite count nor a history average exists, so only a spinner can be shown.
+    /// None: neither a suite count nor a history average exists, so only the elapsed time can be shown.
     pub frac: Option<f32>,
     /// Short text: "76/118", "about 40s left" or "running".
     pub short: String,
@@ -525,12 +525,35 @@ pub(crate) fn kind_chip_text(ui: &mut egui::Ui, kind: &str) {
     theme::kind_tag(ui, kind);
 }
 
-/// Monospace command on one line, cut at `max_w`; the full text shows on hover.
+/// The command without its gate script prefix: `bash /c/Users/x/.claude/gate/jt.sh --rdb a.test.ts` shows as
+/// `--rdb a.test.ts`, so cards that all start the same way tell apart. Other text comes back as it is.
+pub(crate) fn strip_gate_script(text: &str) -> &str {
+    for script in ["jt.sh ", "heavy.sh "] {
+        let Some(i) = text.find(script) else { continue };
+        let (before, after) = (&text[..i], text[i + script.len()..].trim_start());
+        // The script path, behind at most `timeout 120 bash <path>`: a longer lead-in means jt.sh is only mentioned.
+        let path_end = before.is_empty()
+            || before.ends_with(['/', '\\'])
+            || before.trim_end().ends_with("bash");
+        if path_end && before.split_whitespace().count() <= 4 && !after.is_empty() {
+            return after;
+        }
+    }
+    text
+}
+
+/// Monospace command on one line, cut at `max_w`, without the gate script prefix; the full text shows on hover.
 pub(crate) fn command_label(ui: &mut egui::Ui, text: &str, max_w: f32) {
     ui.scope(|ui| {
         ui.set_max_width(max_w);
         ui.add(
-            egui::Label::new(RichText::new(text).monospace().size(11.0).color(TEXT3)).truncate(),
+            egui::Label::new(
+                RichText::new(strip_gate_script(text))
+                    .monospace()
+                    .size(11.0)
+                    .color(TEXT3),
+            )
+            .truncate(),
         )
         .on_hover_text(text);
     });
@@ -586,5 +609,32 @@ fn load_slider(ui: &mut egui::Ui, shared: &crate::state::Shared, cfg: &Config) {
     ui.label(theme::mono(name)).on_hover_text(&tip);
     if r.changed() {
         let _ = shared.set_config(preset(v));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_gate_script;
+
+    #[test]
+    fn the_gate_script_prefix_is_cut_and_other_text_is_kept() {
+        for (full, shown) in [
+            (
+                "bash /c/Users/x/.claude/gate/jt.sh --rdb real-db/a.test.ts",
+                "--rdb real-db/a.test.ts",
+            ),
+            ("timeout 120 bash ~/.claude/gate/jt.sh meta/", "meta/"),
+            ("bash heavy.sh npx next build", "npx next build"),
+            (r"C:\Users\x\.claude\gate\jt.sh  a b", "a b"),
+            // Only mentioned, or nothing after it: unchanged.
+            (
+                "grep -rn foo bar jt.sh README.md",
+                "grep -rn foo bar jt.sh README.md",
+            ),
+            ("bash /c/x/gate/jt.sh ", "bash /c/x/gate/jt.sh "),
+            ("npx jest src/a.test.ts", "npx jest src/a.test.ts"),
+        ] {
+            assert_eq!(strip_gate_script(full), shown, "{full}");
+        }
     }
 }

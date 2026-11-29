@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const GB: u64 = 1 << 30;
 /// A `jt-*` run folder must be this old (by its newest file and its name's time) before a cleanup removes it.
-pub const JT_MIN_AGE_SECS: u64 = 3600;
+pub const JT_MIN_AGE_SECS: u64 = 24 * 3600;
 /// Deepest level a measurement descends; deeper files count as a partial result.
 const MAX_DEPTH: usize = 24;
 /// Time for one refresh over all folders; a folder that does not finish is shown as partial ("at least").
@@ -365,7 +365,7 @@ pub fn guard(f: &Folder, ctx: &Ctx) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// What a cleanup removes without being asked: finished `jt-*` folders older than an hour, and every jest cache no
+/// What a cleanup removes without being asked: finished `jt-*` folders older than 24 hours, and every jest cache no
 /// running or queued job uses.
 pub fn auto_safe(f: &Folder, ctx: &Ctx) -> bool {
     guard(f, ctx).is_ok()

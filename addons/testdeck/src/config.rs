@@ -66,7 +66,8 @@ pub struct Config {
     pub load_level: Option<u8>,
     /// The Disk page warns when jest folders use more than this (GB).
     pub disk_limit_gb: f32,
-    /// Remove finished `jt-*` run folders older than an hour in the background (every 30 minutes).
+    /// Remove finished `jt-*` run folders older than 24 hours in the background (every 30 minutes).
+    /// On by default; a config.toml that saved `false` keeps it.
     pub disk_auto_clean_jt: bool,
     /// Keep the jest caches under `disk_cache_cap_gb` by deleting the oldest unused cache folder first.
     pub disk_cache_cap_enabled: bool,
@@ -105,7 +106,7 @@ impl Default for Config {
             gate_ask_in_user_mode: true,
             load_level: None,
             disk_limit_gb: 20.0,
-            disk_auto_clean_jt: false,
+            disk_auto_clean_jt: true,
             disk_cache_cap_enabled: false,
             disk_cache_cap_gb: 10.0,
         }
@@ -178,8 +179,9 @@ impl Config {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, toml::to_string_pretty(self)?)?;
-        Ok(())
+        // Through a temp file and a rename: a crash mid-write must not leave a broken config.toml (it stops the broker).
+        crate::integration::atomic_write(path, toml::to_string_pretty(self)?.as_bytes())
+            .map_err(anyhow::Error::msg)
     }
 
     pub fn mirror_path(&self) -> PathBuf {
@@ -188,5 +190,52 @@ impl Config {
         } else {
             PathBuf::from(&self.mirror_dir)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("testdeck-config-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn save_goes_through_a_rename_and_loads_back() {
+        let dir = scratch("save");
+        let path = dir.join("config.toml");
+        let cfg = Config {
+            port: 4711,
+            ..Config::default()
+        };
+        cfg.save(&path).unwrap();
+        // A crash left a partial temp file from an earlier save: the next save replaces it, the config is whole.
+        std::fs::write(dir.join("config.toml.new"), "port = ").unwrap();
+        cfg.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap().port, 4711);
+        assert!(!dir.join("config.toml.new").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_run_folder_cleanup_is_on_unless_the_saved_config_says_otherwise() {
+        assert!(Config::default().disk_auto_clean_jt);
+        let dir = scratch("jt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "port = 1\n").unwrap();
+        assert!(
+            Config::load(&path).unwrap().disk_auto_clean_jt,
+            "field missing: the new default"
+        );
+        std::fs::write(&path, "disk_auto_clean_jt = false\n").unwrap();
+        assert!(
+            !Config::load(&path).unwrap().disk_auto_clean_jt,
+            "saved off stays off"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

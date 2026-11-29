@@ -2,7 +2,7 @@
 use crate::scheduler::{Kind, Poll, Request, Ticket};
 use crate::state::Shared;
 use axum::extract::{ConnectInfo, Request as HttpRequest, State};
-use axum::http::StatusCode;
+use axum::http::{header::CONTENT_TYPE, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -49,11 +49,24 @@ async fn loopback_only(
     req: HttpRequest,
     next: Next,
 ) -> Response {
-    if peer.ip().is_loopback() {
-        next.run(req).await
-    } else {
-        (StatusCode::FORBIDDEN, Json(json!({"status": "forbidden"}))).into_response()
+    if !peer.ip().is_loopback() {
+        return (StatusCode::FORBIDDEN, Json(json!({"status": "forbidden"}))).into_response();
     }
+    // A web page can post a body-less request (/pause, /resume) to 127.0.0.1 with a form content type and no CORS
+    // preflight. A JSON content type forces a preflight the broker never answers, so every POST must carry one.
+    let json_body = req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().starts_with("application/json"));
+    if req.method() == Method::POST && !json_body {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(json!({"status": "error", "reason": "POST needs Content-Type: application/json"})),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 fn ok(found: bool) -> Response {
@@ -334,4 +347,59 @@ pub fn resolve_glob(pattern: &str) -> Option<PathBuf> {
         .map(|e| e.path().join(&rest))
         .filter(|p| p.exists())
         .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::state::{AppState, Deps};
+    use std::io::{Read, Write};
+
+    /// One raw HTTP request to the broker; returns the status line.
+    fn http(port: u16, method: &str, path: &str, content_type: Option<&str>) -> String {
+        let mut s = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let ct = content_type
+            .map(|c| format!("Content-Type: {c}\r\n"))
+            .unwrap_or_default();
+        write!(
+            s,
+            "{method} {path} HTTP/1.1\r\nHost: x\r\n{ct}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out.lines().next().unwrap_or_default().to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_post_without_a_json_content_type_is_refused() {
+        let shared = AppState::new(Config::default(), None, Deps::fake());
+        let (port, _stop) = bind(&shared, 0).await.unwrap();
+        let s = shared.clone();
+        tokio::task::spawn_blocking(move || {
+            // A cross-site form can send exactly these.
+            for ct in [
+                None,
+                Some("text/plain"),
+                Some("application/x-www-form-urlencoded"),
+            ] {
+                assert!(http(port, "POST", "/pause", ct).contains("415"), "{ct:?}");
+            }
+            assert!(!s.lock().sched.paused);
+            assert!(http(port, "POST", "/pause", Some("application/json")).contains("200"));
+            assert!(s.lock().sched.paused);
+            assert!(http(
+                port,
+                "POST",
+                "/resume",
+                Some("application/json; charset=utf-8")
+            )
+            .contains("200"));
+            assert!(!s.lock().sched.paused);
+            assert!(http(port, "GET", "/health", None).contains("200"));
+        })
+        .await
+        .unwrap();
+    }
 }

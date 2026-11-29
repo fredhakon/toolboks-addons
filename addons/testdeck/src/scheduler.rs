@@ -264,8 +264,8 @@ impl Scheduler {
     /// count once started, so the split is decided here: the gate, or a job alone with nothing waiting behind it, gets
     /// the whole budget; otherwise the budget is split evenly between the jobs that run or will run beside it (at most
     /// `slots`), times `SPLIT_OVERSUB`: the count is fixed for the life of the job but its cores are not (every job
-    /// may use every core but 0 and 1). In user mode the count
-    /// follows the measured idle cores (core 0 stays free), at least `workers_user_mode`. Free RAM caps the count.
+    /// may use every core but 0 and 1). In user mode the
+    /// count follows the measured idle cores (core 0 stays free), at least `workers_user_mode`. Free RAM caps the count.
     fn workers_for(&self, cfg: &Config, env: &Env, kind: Kind) -> u32 {
         if kind == Kind::Tsc {
             return 1;

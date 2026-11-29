@@ -1,6 +1,6 @@
 //! Orphan finder: node processes running jest, tsc or next, and tsc.exe, that are in no ticket's job object (running,
-//! or ended and still held) and whose parent process is gone. It only lists them; a kill is always a user's click (never
-//! automatic), and it re-checks that the process is still the same orphan first.
+//! or ended and still held) and whose parent process is gone. It only lists them; a kill is always a user's click
+//! (never automatic), and it re-checks that the process is still the same orphan first.
 use crate::state::AppState;
 use serde::Serialize;
 use std::collections::HashSet;

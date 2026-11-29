@@ -1,136 +1,132 @@
-//! AI setup page (PROMPT.md, Phase 3 item 3): health of the gate scripts and the Claude hook, install/repair with
-//! backups, rollback of the last install, and the copy-ready instruction text for agents.
-use crate::integration::{self, Dirs, Health, Level};
-use crate::state::Shared;
-use egui::RichText;
+//! The AI setup section of Settings: whether the scripts agents run are there and current, and the instruction text
+//! for CLAUDE.md. The scripts belong to claude-team-setup; nothing here writes them.
+use super::theme;
+use crate::scripts::{self, Dirs, Script, Status};
+use egui::{Align, Layout, RichText};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
 /// One source for the page and the docs.
 const SNIPPET: &str = include_str!("../../docs/AGENTS-SNIPPET.md");
 
-const HOW: &str = "Agents never talk to Testdeck directly. They run tests and builds through the bash scripts in \
-~/.claude/gate (jt.sh, heavy.sh, gate.sh); slots.sh asks this app for a slot over 127.0.0.1 and waits in its queue, \
-and falls back to the old file queue when the app is not running, so nothing hangs. Claude Code also has a \
-PreToolUse hook: it moves a raw heavy command into heavy.sh and asks Testdeck first whether the command can run now \
-(foreground, 10-minute timeout) or will queue (background, the agent is notified when it ends). Codex, Gemini and \
-other agents follow the instruction text below.";
-
 #[derive(Default)]
 pub(crate) struct State {
-    health: Option<Health>,
-    pending: Option<Receiver<Health>>,
-    /// The install plan awaiting confirmation.
-    confirm: Option<Vec<String>>,
-    messages: Vec<String>,
+    /// Where to look; None is this user's `.claude`. Tests give a scratch folder.
+    pub(super) dirs: Option<Dirs>,
+    scripts: Option<Vec<Script>>,
+    pending: Option<Receiver<Vec<Script>>>,
+    error: Option<String>,
 }
 
-pub(crate) fn show(ui: &mut egui::Ui, st: &mut State, shared: &Shared) {
+impl State {
+    fn dirs(&self) -> Dirs {
+        self.dirs.clone().unwrap_or_else(Dirs::from_env)
+    }
+
+    /// Reads the scripts off the UI thread.
+    fn refresh(&mut self) {
+        let dirs = self.dirs();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(scripts::check(&dirs));
+        });
+        self.pending = Some(rx);
+    }
+
+    #[cfg(test)]
+    pub(super) fn ready(&self) -> bool {
+        self.scripts.is_some()
+    }
+}
+
+pub(crate) fn show(ui: &mut egui::Ui, st: &mut State, script_seen: Option<u32>) {
+    if st.scripts.is_none() && st.pending.is_none() {
+        st.refresh();
+    }
     if let Some(rx) = &st.pending {
         match rx.try_recv() {
-            Ok(h) => {
-                st.health = Some(h);
+            Ok(s) => {
+                st.scripts = Some(s);
                 st.pending = None;
             }
-            Err(_) => ui.ctx().request_repaint_after(Duration::from_millis(200)),
+            Err(_) => ui.ctx().request_repaint_after(Duration::from_secs(1)),
         }
     }
-    if st.health.is_none() && st.pending.is_none() {
-        refresh(st, shared);
-    }
-    let dirs = Dirs::from_env(shared.data_dir());
-
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.heading("AI setup");
-        ui.label(format!("Gate folder {}   Claude folder {}", dirs.gate.display(), dirs.claude.display()));
-        ui.add_space(6.0);
-        if let Some(h) = &st.health {
-            egui::Grid::new("ai_health").num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
-                for r in &h.rows {
-                    let color = match r.level {
-                        Level::Ok => super::theme::GREEN,
-                        Level::Warn => super::theme::AMBER,
-                        Level::Bad => super::theme::RED,
-                    };
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                    ui.painter().circle_filled(rect.center(), 5.0, color);
-                    ui.label(RichText::new(&r.label).strong());
-                    ui.label(&r.reason);
-                    ui.end_row();
-                }
-            });
-        }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let busy = st.pending.is_some();
-            if ui.add_enabled(!busy, egui::Button::new("Check again")).clicked() {
-                refresh(st, shared);
-            }
-            let plan = st.health.as_ref().map(|h| h.plan.clone()).unwrap_or_default();
-            let label = if plan.is_empty() { "Install / repair (nothing to do)" } else { "Install / repair…" };
-            if ui.add_enabled(!busy && !plan.is_empty(), egui::Button::new(label)).clicked() {
-                st.confirm = Some(plan);
-            }
-            if ui.add_enabled(!busy, egui::Button::new("Roll back last install")).clicked() {
-                st.messages = integration::rollback(&dirs).unwrap_or_else(|e| vec![e]);
-                refresh(st, shared);
-            }
-            if busy {
-                ui.spinner();
+    super::cleanup::section(ui, theme::card(), |ui| {
+        super::cleanup::heading(ui, "AI setup", |ui| {
+            if ui
+                .add_enabled(st.pending.is_none(), egui::Button::new("Check again"))
+                .clicked()
+            {
+                st.refresh();
+                ui.ctx().request_repaint();
             }
         });
-        // Inline, not a floating window: the add-on draws only inside its page.
-        if let Some(plan) = st.confirm.clone() {
-            super::theme::card().show(ui, |ui| {
-                super::theme::title(ui, "Install / repair");
-                ui.label("These files change. Every replaced file is backed up first; Roll back undoes this install.");
-                for p in &plan {
-                    ui.label(RichText::new(format!("- {p}")).monospace());
-                }
-                ui.horizontal(|ui| {
-                    if ui.button("Install").clicked() {
-                        st.messages = match integration::install(&dirs) {
-                            Ok(lines) if lines.is_empty() => vec!["nothing changed".into()],
-                            Ok(lines) => lines,
-                            Err(e) => vec![format!("install failed: {e}")],
-                        };
-                        st.confirm = None;
-                        refresh(st, shared);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        st.confirm = None;
-                    }
+        super::cleanup::muted(
+            ui,
+            "The scripts agents run come from the claude-team-setup repository. Testdeck only checks that they are \
+             there and talk to this broker.",
+        );
+        for s in st.scripts.iter().flatten() {
+            let (word, color, why) = match s.status {
+                Status::Present => ("Present", theme::GREEN, None),
+                Status::Missing => ("Missing", theme::RED, Some("Not found.")),
+                Status::Older(why) => ("Older than the broker", theme::AMBER, Some(why)),
+                Status::Unregistered => (
+                    "Not registered",
+                    theme::AMBER,
+                    Some("settings.json does not run it before Bash commands."),
+                ),
+            };
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(theme::mono(&s.name));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(word).color(color));
                 });
             });
+            if let Some(why) = why {
+                let text = format!("{why} Update claude-team-setup and run its install.sh.");
+                ui.add(egui::Label::new(RichText::new(text).small().color(theme::TEXT2)).wrap());
+            }
         }
-        for m in &st.messages {
-            ui.label(RichText::new(m).monospace().small());
+        if st.scripts.is_none() {
+            super::cleanup::muted(ui, "Checking.");
         }
-
-        ui.add_space(12.0);
-        ui.heading("How agents talk to Testdeck");
-        ui.label(HOW);
-
-        ui.add_space(12.0);
+        ui.separator();
         ui.horizontal(|ui| {
-            ui.heading("Instructions for CLAUDE.md / AGENTS.md");
-            if ui.button("Copy").clicked() {
+            ui.label("Last request from a script");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let seen = script_seen.map_or_else(|| "-".into(), super::hhmm);
+                ui.label(theme::mono(seen));
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Copy CLAUDE.md lines").clicked() {
                 ui.ctx().copy_text(SNIPPET.into());
             }
+            let gate = st.dirs().gate;
+            if ui
+                .link("Gate folder")
+                .on_hover_text(gate.display().to_string())
+                .clicked()
+            {
+                st.error = open_folder(&gate).err();
+            }
         });
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(RichText::new(SNIPPET).monospace());
-        });
+        if let Some(e) = &st.error {
+            ui.label(RichText::new(e).color(theme::RED));
+        }
     });
 }
 
-/// Runs the health check off the UI thread (it starts bash for the fallback check).
-fn refresh(st: &mut State, shared: &Shared) {
-    let port = shared.lock().config.port;
-    let dirs = Dirs::from_env(shared.data_dir());
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(integration::check(&dirs, port));
-    });
-    st.pending = Some(rx);
+fn open_folder(dir: &std::path::Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("No folder at {}", dir.display()));
+    }
+    std::process::Command::new("explorer.exe")
+        .arg(dir)
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("Could not open the folder: {e}"))
 }

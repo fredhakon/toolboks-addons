@@ -71,3 +71,14 @@ Release blockers:
 - Testdeck: the once-a-second tick wakes the waiting `/acquire` requests only when a job was granted or ended, a waiting request dropped out of the queue or user mode changed, instead of every second.
 - Testdeck: "Remove old run folders" is now on by default and removes finished `jt-*` folders in %TEMP% that are older than 24 hours (it was off, and the age was 1 hour) and that no running job uses. A `config.toml` that saved the setting keeps its value.
 - Testdeck: added tests for the RAM guard (candidate order, minimum age, 60 s spacing, requeue or kill), for the requeue order, for the pid-reuse check, for the POST header and for saving the config.
+
+Testdeck 1.0:
+
+- Testdeck: every job runs in its own Windows job object, so its processes are found, limited, measured and ended exactly, and processes left after a job ends are listed as leftovers with Kill and Ignore (automatic ending is opt-in, off by default).
+- Testdeck: jobs start when their cores and RAM fit the load of the PC instead of waiting for a fixed slot; a preset sets four limits, user mode keeps 4 cores free, and every waiting job says why. Slot settings are gone.
+- Testdeck: database lanes start when a real-database job needs one, stop when idle, never start with Testdeck, and show their state, CPU, RAM and recent events.
+- Testdeck: four pages. Overview shows running and waiting jobs with the machine load, DB lanes the four lanes, Cleanup leftovers, orphan processes and jest folders, Settings every limit and AI setup.
+- Testdeck: Settings changes apply at once; there is no Apply button. RAM per worker, the toast delay and the file queue folder are no longer on the page; their `config.toml` values still load.
+- Testdeck: AI setup no longer installs or rolls back scripts and writes nothing under `.claude`; it shows each claude-team-setup script as present, missing, older than the broker or not registered.
+- Testdeck: the disk cleanup leaves a `jt-*` folder alone while a job writes its log there, when it is a junction or when it could not be measured to the end; single folders can no longer be ticked for removal.
+- Testdeck: queued jobs move with Up and Down buttons, which the keyboard reaches.

@@ -1,4 +1,4 @@
 {
-  "pages": ["Overview", "History", "Agents", "DB lanes", "Orphans", "Disk", "AI setup", "Settings"],
+  "pages": ["Overview", "DB lanes", "Cleanup", "Settings"],
   "background": true
 }

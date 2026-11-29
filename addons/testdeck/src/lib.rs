@@ -9,7 +9,6 @@ pub mod guard;
 pub mod history;
 pub mod idle;
 pub mod instance;
-pub mod integration;
 pub mod known_red;
 pub mod lanes;
 pub mod mirror;
@@ -17,6 +16,7 @@ pub mod notify;
 pub mod orphans;
 pub mod progress;
 pub mod scheduler;
+pub mod scripts;
 pub mod state;
 pub mod sysmon;
 pub mod ui;
@@ -30,9 +30,7 @@ use std::sync::{Arc, Mutex};
 use toolboks_addon_sdk::{NativeAddon, StatusItem, TrayItem};
 
 pub const ID: &str = "toolboks.testdeck";
-pub const PAGES: [&str; 8] = [
-    "Overview", "History", "Agents", "DB lanes", "Orphans", "Disk", "AI setup", "Settings",
-];
+pub const PAGES: [&str; 4] = ["Overview", "DB lanes", "Cleanup", "Settings"];
 
 /// `<Toolboks data folder>/addon-data/toolboks.testdeck`.
 pub fn data_dir() -> PathBuf {
@@ -42,12 +40,11 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// The files the standalone Testdeck kept in `%APPDATA%\testdeck`.
-const LEGACY_FILES: [&str; 7] = [
+const LEGACY_FILES: [&str; 6] = [
     "config.toml",
     "history.db",
     "history.db-wal",
     "history.db-shm",
-    "install-log.json",
     "cache.db",
     "known-red.txt",
 ];
@@ -96,7 +93,7 @@ pub struct Testdeck {
 }
 
 impl Testdeck {
-    /// Does what the standalone `main` did: one instance per data folder, config, history, the 30 s stats thread
+    /// Does what the standalone `main` did: one instance per data folder, config, history
     /// and the broker on its own tokio runtime. Never waits for the port, so the first frame comes at once; a
     /// failure becomes an in-page error and the add-on keeps running (exiting would only restart it).
     pub fn new() -> Self {
@@ -125,6 +122,15 @@ impl Testdeck {
     }
 }
 
+/// The host said quit: running jobs must not keep limits nobody will lift.
+impl Drop for Testdeck {
+    fn drop(&mut self) {
+        if let Some(core) = &self.core {
+            core.shared.lift_limits();
+        }
+    }
+}
+
 impl Default for Testdeck {
     fn default() -> Self {
         Self::new()
@@ -144,25 +150,28 @@ fn start() -> anyhow::Result<Core> {
     let config = Config::load(&path)
         .map_err(|e| anyhow::anyhow!("cannot read {}: {e:#}", path.display()))?;
     let history = Arc::new(History::open(&History::path_beside(&path))?);
+    // A scratch run (`TOOLBOKS_DATA_DIR`, the protocol tests) must not start or stop the machine's lanes.
+    let lane_host: Arc<dyn lanes::Host> = if std::env::var_os("TOOLBOKS_DATA_DIR").is_some() {
+        Arc::new(lanes::NoLanes)
+    } else {
+        Arc::new(lanes::GateHost)
+    };
     let deps = Deps {
+        lanes: lane_host,
         proc_ctl: Arc::new(winproc::WinProc),
         sink: history.clone(),
         idle: Arc::new(idle::WinIdle),
         load: Box::new(sysmon::SysMon::default()),
     };
     let shared = AppState::new(config, Some(path), deps);
-    // Every 30 s: the per-command averages the queue ETA reads, so it does not need a page open.
-    let (s, h) = (shared.clone(), history.clone());
-    std::thread::spawn(move || loop {
-        let stats = h.job_averages();
-        s.lock().job_stats = stats;
-        std::thread::sleep(std::time::Duration::from_secs(30));
-    });
-    // Every 30 minutes: the automatic jest folder cleanup, when the config turns it on (off by default).
+    // The usual durations, read once; every job that ends is added in memory.
+    let stats = history.job_averages();
+    shared.lock().job_stats = stats;
+    // Every 30 minutes: the automatic jest folder cleanup (old run folders on by default, the cache cap off).
     let (s, h) = (shared.clone(), history.clone());
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(30 * 60));
-        if let Some(o) = folders::auto_clean(&s, h.job_paths()) {
+        if let Some(o) = folders::auto_clean(&s, &std::env::temp_dir(), h.job_paths()) {
             if !o.removed.is_empty() || !o.failed.is_empty() {
                 eprintln!(
                     "testdeck: disk cleanup freed {} MB in {} folders, {} kept or failed",
@@ -173,6 +182,7 @@ fn start() -> anyhow::Result<Core> {
             }
         }
     });
+    lanes::spawn_poller(shared.clone());
     let broker_error = Arc::new(Mutex::new(None));
     let (s, err) = (shared.clone(), broker_error.clone());
     std::thread::spawn(move || {
@@ -246,7 +256,7 @@ impl NativeAddon for Testdeck {
         self.page
     }
 
-    /// Drops the page caches (the lanes poller, the history query, the jest log tracker); the broker keeps running.
+    /// Drops the page state; the broker keeps running.
     fn suspend(&mut self) {
         self.app = None;
     }
@@ -282,7 +292,7 @@ impl NativeAddon for Testdeck {
         if c.user_mode() {
             items.push(StatusItem {
                 text: "User mode".into(),
-                tooltip: Some("One slot, low priority".into()),
+                tooltip: Some("More cores kept free, low priority".into()),
             });
         }
         if asking {

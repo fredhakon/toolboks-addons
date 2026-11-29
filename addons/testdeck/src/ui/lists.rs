@@ -1,7 +1,6 @@
-//! The two suite lists, edited as plain text: flaky suites (part of the config, saved with Settings' Apply) and the
+//! The two suite lists, edited as plain text: flaky suites (part of the config, saved as the rest of Settings) and the
 //! known-red list (`known-red.txt` in the data folder, saved on its own).
-use super::ok_color;
-use crate::lanes::data_dir;
+use super::theme;
 use crate::state::Shared;
 use egui::Ui;
 use std::path::Path;
@@ -12,7 +11,22 @@ const KNOWN_RED_HEADER: &str =
 #[derive(Default)]
 pub(crate) struct State {
     flaky_text: String,
+    /// The flaky text was typed in and is not in the config yet.
+    flaky_unsaved: bool,
     known: Known,
+}
+
+impl State {
+    pub(super) fn unsaved(&self) -> bool {
+        self.flaky_unsaved
+    }
+
+    /// Puts the typed flaky suites into `list`, when there are any.
+    pub(super) fn commit(&mut self, list: &mut Vec<String>) {
+        if std::mem::take(&mut self.flaky_unsaved) {
+            *list = parse(&self.flaky_text);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -33,25 +47,28 @@ fn parse(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// One suite path or fragment per line; the list is `d.flaky_suites` of the Settings draft.
+/// One suite path or fragment per line; the list is `flaky_suites` of the config.
 pub(crate) fn flaky(ui: &mut Ui, st: &mut State, list: &mut Vec<String>) {
     ui.label(egui::RichText::new("Flaky suites").strong());
-    ui.weak("A run whose only failures are listed here reruns them once alone. One path or fragment per line. Saved with Apply.");
-    // A draft that changed from outside (Revert) wins over the text; typing keeps both equal.
-    if parse(&st.flaky_text) != *list {
+    ui.weak("A run whose only failures are listed here reruns them once alone. One path or fragment per line. Saved when you leave the box.");
+    // A list that changed from outside wins over the text, but never over an edit not saved yet.
+    if !st.flaky_unsaved && parse(&st.flaky_text) != *list {
         st.flaky_text = list.join("\n");
     }
     let edit = egui::TextEdit::multiline(&mut st.flaky_text)
         .font(egui::TextStyle::Monospace)
         .desired_rows(4)
         .desired_width(f32::INFINITY);
-    if ui.add(edit).changed() {
-        *list = parse(&st.flaky_text);
+    let r = ui.add(edit);
+    st.flaky_unsaved |= r.changed();
+    // Also when the window loses the focus: the process may end while the box still has it.
+    if !r.has_focus() || !ui.input(|i| i.focused) {
+        st.commit(list);
     }
 }
 
 pub(crate) fn known_red(ui: &mut Ui, st: &mut State, shared: &Shared) {
-    let path = data_dir(shared).join("known-red.txt");
+    let path = shared.data_dir().join("known-red.txt");
     let k = &mut st.known;
     if !k.loaded {
         load(k, &path);
@@ -64,7 +81,7 @@ pub(crate) fn known_red(ui: &mut Ui, st: &mut State, shared: &Shared) {
         .desired_width(f32::INFINITY);
     ui.add(edit);
     let dirty = k.text != k.on_disk;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.add_enabled(dirty, egui::Button::new("Save")).clicked() {
             k.note = Some(save(k, &path));
         }
@@ -80,14 +97,14 @@ pub(crate) fn known_red(ui: &mut Ui, st: &mut State, shared: &Shared) {
                 ui.colored_label(ui.visuals().error_fg_color, e.as_str());
             }
             Some(Ok(m)) if !dirty => {
-                ui.colored_label(ok_color(ui), m.as_str());
+                ui.colored_label(theme::GREEN, m.as_str());
             }
             _ if dirty => {
                 ui.weak("Unsaved changes");
             }
             _ => {}
         }
-        ui.weak(path.display().to_string());
+        ui.add(egui::Label::new(egui::RichText::new(path.display().to_string()).weak()).wrap());
     });
 }
 
@@ -127,4 +144,40 @@ fn save(k: &mut Known, path: &Path) -> Result<String, String> {
     k.text = text.clone();
     k.on_disk = text;
     Ok("Saved.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_typed_suite_is_committed_when_the_window_loses_the_focus() {
+        let ctx = egui::Context::default();
+        let mut st = State::default();
+        let mut list = Vec::new();
+        let mut frame = |focused, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                focused,
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| flaky(ui, &mut st, &mut list))
+                .textures_delta
+                .clear();
+            list.clone()
+        };
+        let tab = egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        frame(true, Vec::new());
+        frame(true, vec![tab]);
+        frame(true, Vec::new());
+        let typed = frame(true, vec![egui::Event::Text("a/b".into())]);
+        assert!(typed.is_empty(), "the box still has the focus");
+        assert_eq!(frame(false, Vec::new()), ["a/b"]);
+    }
 }

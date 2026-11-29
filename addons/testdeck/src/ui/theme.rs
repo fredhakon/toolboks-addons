@@ -7,17 +7,21 @@ use toolboks_shared::ui as tb;
 pub(crate) use tb::{AMBER, BORDER, GREEN, RED, TEXT};
 /// The card fill.
 pub(crate) const PANEL: Color32 = tb::PANEL_BG;
-/// Secondary and tertiary text are one muted tone in Toolboks.
+/// Secondary text: the muted tone of Toolboks.
 pub(crate) const TEXT2: Color32 = tb::MUTED;
-pub(crate) const TEXT3: Color32 = tb::MUTED;
-/// Warnings that need action (stalled jobs, orphans, failures).
-pub(crate) const ORANGE: Color32 = tb::RED;
+/// Jest caches in the disk bar; the run folders beside them use `LANES`, the dim tone.
+pub(crate) const CACHES: Color32 = tb::DATA_MEMORY;
 /// The unfilled part of a bar.
 pub(crate) const TRACK: Color32 = tb::BORDER;
-/// Dark ink for text drawn on a filled kind colour.
-pub(crate) const INK: Color32 = tb::WINDOW_BG;
-/// A finished job that failed, as a muted block on the slot timeline.
-pub(crate) const FAILED_BLOCK: Color32 = Color32::from_rgb(0x4a, 0x22, 0x20);
+/// Machine rail: all test jobs in the RAM split, the lanes' mysqld, and other programs.
+pub(crate) const JOBS: Color32 = tb::DATA_DISK;
+/// Dimmer than the muted tone, which "other" kinds and "other programs" use: the legend keeps them apart.
+pub(crate) const LANES: Color32 = Color32::from_rgb(
+    (tb::MUTED.r() as u16 * 2 / 3) as u8,
+    (tb::MUTED.g() as u16 * 2 / 3) as u8,
+    (tb::MUTED.b() as u16 * 2 / 3) as u8,
+);
+pub(crate) const OTHER: Color32 = tb::MUTED;
 
 pub(crate) fn kind_color(kind: &str) -> Color32 {
     match kind {
@@ -27,20 +31,6 @@ pub(crate) fn kind_color(kind: &str) -> Color32 {
         "tsc" => tb::DATA_GPU,
         _ => tb::DATA_SECOND,
     }
-}
-
-/// The kind colour at about a fifth strength over a panel: the unfilled part of a bar or block.
-pub(crate) fn dim(c: Color32) -> Color32 {
-    let mix = |a: u8, b: u8| (f32::from(a) * 0.2 + f32::from(b) * 0.8).round() as u8;
-    Color32::from_rgb(
-        mix(c.r(), PANEL.r()),
-        mix(c.g(), PANEL.g()),
-        mix(c.b(), PANEL.b()),
-    )
-}
-
-pub(crate) fn ok_color() -> Color32 {
-    GREEN
 }
 
 /// Headings and names.
@@ -72,9 +62,9 @@ pub(crate) fn card() -> Frame {
         .inner_margin(tb::CARD_PAD)
 }
 
-/// A plain host-styled button.
-pub(crate) fn small_button(ui: &mut Ui, text: impl Into<egui::WidgetText>) -> Response {
-    ui.button(text)
+/// The smaller frame of a tile inside a card (one DB lane in the rail).
+pub(crate) fn tile() -> Frame {
+    card().fill(tb::WINDOW_BG).inner_margin(8.0)
 }
 
 /// Whether a button drawn on the live pages was clicked, read through a fixed id. Auto ids there shift when an earlier
@@ -110,13 +100,4 @@ pub(crate) fn paint_bar(
         fill.set_width((rect.width() * f.clamp(0.0, 1.0)).max(if f > 0.0 { r * 2.0 } else { 0.0 }));
         p.rect_filled(fill, r, color);
     }
-}
-
-/// A small coloured kind tag.
-pub(crate) fn kind_tag(ui: &mut Ui, kind: &str) {
-    ui.label(
-        RichText::new(kind)
-            .size(tb::TEXT_BODY)
-            .color(kind_color(kind)),
-    );
 }

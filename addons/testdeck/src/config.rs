@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// The test load slider, lightest first. Each preset sets the queue and load limits from this PC's thread count.
+/// The test load slider, lightest first. Each preset sets the four admission limits from this PC's thread count.
 pub const LOAD_LEVELS: [&str; 4] = ["Light", "Medium", "High", "Heavy"];
 
 /// Logical CPU threads of this PC.
@@ -14,30 +14,24 @@ pub fn threads() -> u32 {
 #[serde(default)]
 pub struct Config {
     pub port: u16,
-    pub slots: u32,
-    /// Type checks (tsc, npm run typecheck) are single-core: they run in their own lane beside the jest slots.
-    pub tsc_slots: u32,
-    /// Workers the running jobs share: a job alone gets all of them, the gate always does. 0 = every logical core
-    /// but two.
-    pub worker_budget: u32,
     /// Free RAM each worker is expected to need; a grant gets no more workers than free RAM allows.
     pub ram_per_worker_gb: f32,
-    /// Fewest workers a job gets while the user is on the PC.
-    pub workers_user_mode: u32,
-    /// In user mode grant workers from the cores that are idle (core 0 stays free), at least `workers_user_mode`.
-    pub workers_user_mode_idle: bool,
-    /// While jobs wait and the 10 s CPU average is under half of `cpu_threshold` (RAM free, no gate), start up to
-    /// `slots` extra jobs beyond the slot limit, one per 20 s. Jobs that wait for a real-DB lane never use it.
-    pub idle_boost: bool,
-    /// Percent; load-based grants need the 10 s CPU average below this.
+    /// RAM a type check or a build is expected to need.
+    pub ram_flat_gb: f32,
+    /// Most workers one job gets.
+    pub max_workers_per_job: u32,
+    /// Cores kept for the owner: no job but the gate runs on them, and none reserves them.
+    pub cores_reserved: u32,
+    /// Cores kept free while the owner uses the PC, when that is more.
+    pub cores_reserved_user: u32,
+    /// Percent; new jobs wait from this 10 s CPU average.
     pub cpu_threshold: f32,
+    /// RAM kept free: a new job's expected RAM must fit above it.
     pub ram_free_min_gb: f32,
     pub auto_user_mode: bool,
     pub idle_minutes: u32,
     pub gate_exclusive: bool,
     pub gate_first: bool,
-    /// Split the cores between the running jobs (not the gate) and lock each job's process tree to its share.
-    pub cpu_cap: bool,
     pub heartbeat_timeout_secs: u64,
     /// Empty means `%TEMP%\jt-slots`, the dir the bash file queue uses.
     pub mirror_dir: String,
@@ -48,8 +42,12 @@ pub struct Config {
     /// Suites rerun once alone when they are the only failures.
     pub flaky_suites: Vec<String>,
     // Safety and convenience.
-    /// A job with no new PASS/FAIL line for this long is marked stalled.
+    /// A job with almost no CPU use and no log output for this long is marked stalled.
     pub stall_minutes: u32,
+    /// End the processes still running 30 s after their job was released, instead of only listing them.
+    pub kill_leftovers: bool,
+    /// Start a database lane early when a real-DB job waits in the queue and no lane is free.
+    pub lane_prewarm: bool,
     /// Below this free RAM the newest non-gate job is killed and requeued at the head.
     pub ram_kill_free_gb: f32,
     /// Toast when a gate, or any run at least this long, ends.
@@ -64,7 +62,7 @@ pub struct Config {
     /// The test load preset (index into `LOAD_LEVELS`) the limits match; None = set by hand. Re-applied on start, so a
     /// preset follows the thread count of the PC it runs on.
     pub load_level: Option<u8>,
-    /// The Disk page warns when jest folders use more than this (GB).
+    /// The Cleanup page warns when jest folders use more than this (GB).
     pub disk_limit_gb: f32,
     /// Remove finished `jt-*` run folders older than 24 hours in the background (every 30 minutes).
     /// On by default; a config.toml that saved `false` keeps it.
@@ -78,26 +76,25 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             port: 47123,
-            slots: 2,
-            tsc_slots: 3,
-            worker_budget: 0,
             ram_per_worker_gb: 0.75,
-            workers_user_mode: 1,
-            workers_user_mode_idle: true,
-            idle_boost: true,
+            ram_flat_gb: 3.0,
+            max_workers_per_job: 8,
+            cores_reserved: 2,
+            cores_reserved_user: 4,
             cpu_threshold: 85.0,
             ram_free_min_gb: 4.0,
             auto_user_mode: true,
             idle_minutes: 5,
             gate_exclusive: true,
             gate_first: true,
-            cpu_cap: true,
             heartbeat_timeout_secs: 30,
             mirror_dir: String::new(),
             cache_enabled: true,
             cache_ttl_hours: 24,
             flaky_suites: vec!["rate-limit/api-v1-edge-and-parser-select".into()],
             stall_minutes: 10,
+            kill_leftovers: false,
+            lane_prewarm: true,
             ram_kill_free_gb: 2.0,
             toast_min_minutes: 5,
             night_window_enabled: false,
@@ -131,47 +128,37 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Sets the queue and load limits of a test load preset, scaled to `threads` logical CPU threads.
+    /// Sets the four admission limits of a test load preset, scaled to `threads` logical CPU threads: cores kept
+    /// for the owner, CPU limit for new jobs, RAM reserve and workers per job.
     pub fn set_load(&mut self, level: u8, threads: u32) {
         let t = threads.max(1);
-        let (slots, tsc, budget, cpu, ram) = match level {
-            0 => (1, 1, (t / 4).max(1), 60.0, 6.0),
-            1 => ((t / 16).max(2), 2, (t / 2).max(1), 80.0, 4.0),
-            2 => (
-                (t / 8).max(2),
-                (t / 10).max(2),
-                t.saturating_sub(2).max(1),
-                95.0,
-                3.0,
-            ),
-            _ => ((t / 4).max(3), (t / 8).max(3), t, 100.0, 2.0),
+        let (cores, cpu, ram, workers) = match level {
+            0 => (t - (t / 4).max(1), 60.0, 6.0, 4),
+            1 => (t - (t / 2).max(1), 80.0, 4.0, 6),
+            2 => (2.min(t - 1), 95.0, 3.0, 8),
+            _ => (0, 100.0, 2.0, 8),
         };
-        self.slots = slots;
-        self.tsc_slots = tsc;
-        self.worker_budget = budget;
+        self.cores_reserved = cores;
         self.cpu_threshold = cpu;
         self.ram_free_min_gb = ram;
+        self.max_workers_per_job = workers;
         self.load_level = Some(level.min(3));
     }
 
     /// The preset these limits match, if any.
     pub fn matching_load(&self, threads: u32) -> Option<u8> {
+        let limits = |c: &Self| {
+            (
+                c.cores_reserved,
+                c.cpu_threshold,
+                c.ram_free_min_gb,
+                c.max_workers_per_job,
+            )
+        };
         (0..LOAD_LEVELS.len() as u8).find(|&l| {
             let mut c = self.clone();
             c.set_load(l, threads);
-            (
-                c.slots,
-                c.tsc_slots,
-                c.worker_budget,
-                c.cpu_threshold,
-                c.ram_free_min_gb,
-            ) == (
-                self.slots,
-                self.tsc_slots,
-                self.worker_budget,
-                self.cpu_threshold,
-                self.ram_free_min_gb,
-            )
+            limits(&c) == limits(self)
         })
     }
 
@@ -180,7 +167,7 @@ impl Config {
             std::fs::create_dir_all(dir)?;
         }
         // Through a temp file and a rename: a crash mid-write must not leave a broken config.toml (it stops the broker).
-        crate::integration::atomic_write(path, toml::to_string_pretty(self)?.as_bytes())
+        crate::scripts::atomic_write(path, toml::to_string_pretty(self)?.as_bytes())
             .map_err(anyhow::Error::msg)
     }
 
@@ -206,6 +193,7 @@ mod tests {
     #[test]
     fn save_goes_through_a_rename_and_loads_back() {
         let dir = scratch("save");
+        let _scratch_dir = crate::mirror::Scratch(dir.clone());
         let path = dir.join("config.toml");
         let cfg = Config {
             port: 4711,
@@ -221,9 +209,51 @@ mod tests {
     }
 
     #[test]
+    fn leftovers_are_only_listed_by_default() {
+        assert!(!Config::default().kill_leftovers);
+    }
+
+    #[test]
+    fn an_old_config_with_the_slot_settings_loads_and_keeps_its_preset() {
+        let dir = scratch("old");
+        let _scratch_dir = crate::mirror::Scratch(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "slots = 4\ntsc_slots = 3\nworker_budget = 30\nidle_boost = true\ncpu_cap = false\n\
+             workers_user_mode = 2\nworkers_user_mode_idle = false\nload_level = 2\n",
+        )
+        .unwrap();
+        let c = Config::load(&path).unwrap();
+        assert_eq!(c.load_level, Some(2));
+        assert_eq!((c.cpu_threshold, c.ram_free_min_gb), (95.0, 3.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_preset_sets_four_limits_and_is_recognised() {
+        let mut c = Config::default();
+        c.set_load(2, 32);
+        assert_eq!(
+            (
+                c.cores_reserved,
+                c.cpu_threshold,
+                c.ram_free_min_gb,
+                c.max_workers_per_job
+            ),
+            (2, 95.0, 3.0, 8)
+        );
+        assert_eq!(c.matching_load(32), Some(2));
+        c.max_workers_per_job = 7;
+        assert_eq!(c.matching_load(32), None);
+    }
+
+    #[test]
     fn old_run_folder_cleanup_is_on_unless_the_saved_config_says_otherwise() {
         assert!(Config::default().disk_auto_clean_jt);
         let dir = scratch("jt");
+        let _scratch_dir = crate::mirror::Scratch(dir.clone());
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         std::fs::write(&path, "port = 1\n").unwrap();

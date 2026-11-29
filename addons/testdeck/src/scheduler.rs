@@ -514,6 +514,16 @@ impl Scheduler {
         Some(f)
     }
 
+    /// Marks a running ticket as being stopped for low RAM, before its processes are killed: from now on its
+    /// heartbeat answers "requeue", so the client that sees jest die is never told "ok". False when it does not run.
+    pub fn mark_requeue_pending(&mut self, t: Ticket, now: Secs) -> bool {
+        let running = self.running.iter().any(|r| r.ticket == t);
+        if running {
+            self.requeued.insert(t, now);
+        }
+        running
+    }
+
     pub fn is_requeued(&self, t: Ticket) -> bool {
         self.requeued.contains_key(&t)
     }

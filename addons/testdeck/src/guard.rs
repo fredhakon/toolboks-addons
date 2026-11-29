@@ -152,3 +152,185 @@ pub fn tick(s: &AppState, now: Secs) {
     eprintln!("testdeck: RAM guard, ticket {}: {body}", j.ticket);
     notify::toast(title, &body);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::scheduler::{Request, Running};
+    use crate::state::{AppState, Deps, ProcCtl, Shared};
+    use std::sync::{Arc, Mutex};
+
+    /// Records the pids whose descendants or whole tree were killed. `native` is what `kill_descendants` reports.
+    struct Stopper {
+        native: usize,
+        descendants: Mutex<Vec<u32>>,
+        killed: Mutex<Vec<u32>>,
+    }
+    impl ProcCtl for Stopper {
+        fn is_alive(&self, _win_pid: u32) -> bool {
+            true
+        }
+        fn set_tree_priority(&self, _win_pid: u32, _below_normal: bool) {}
+        fn kill_tree(&self, win_pid: u32) {
+            self.killed.lock().unwrap().push(win_pid);
+        }
+        fn kill_descendants(&self, win_pid: u32) -> usize {
+            self.descendants.lock().unwrap().push(win_pid);
+            self.native
+        }
+    }
+
+    /// Running jobs, ticket = pid: (ticket, kind, requeue_ok, granted_at). Free RAM is 1 GB, under the 2 GB kill line.
+    fn setup(native: usize, jobs: &[(u32, Kind, bool, Secs)]) -> (Arc<Stopper>, Shared) {
+        let ctl = Arc::new(Stopper {
+            native,
+            descendants: Mutex::default(),
+            killed: Mutex::default(),
+        });
+        let mut deps = Deps::fake();
+        deps.proc_ctl = ctl.clone();
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let config = Config {
+            mirror_dir: std::env::temp_dir()
+                .join(format!(
+                    "td-guard-test-{}-{}",
+                    std::process::id(),
+                    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ))
+                .to_string_lossy()
+                .into_owned(),
+            ..Config::default()
+        };
+        let s = AppState::new(config, None, deps);
+        {
+            let mut c = s.lock();
+            c.load.ram_free_gb = 1.0;
+            for &(pid, kind, requeue_ok, granted_at) in jobs {
+                c.sched.running.push(Running {
+                    ticket: pid.into(),
+                    req: Request {
+                        kind,
+                        cwd: String::new(),
+                        command: "jest".into(),
+                        requester: "test".into(),
+                        priority: 0,
+                        log_glob: None,
+                        shell_pid: None,
+                        win_pid: Some(pid),
+                        requeue_ok,
+                        requeue_of: None,
+                    },
+                    workers: 1,
+                    granted_at,
+                    last_heartbeat: granted_at,
+                    below_normal: false,
+                    stalled: false,
+                    cpu_mask: 0,
+                });
+            }
+        }
+        (ctl, s)
+    }
+
+    fn running(s: &Shared) -> Vec<Ticket> {
+        let mut v: Vec<Ticket> = s.lock().sched.running.iter().map(|r| r.ticket).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn enough_free_ram_stops_nothing() {
+        let (ctl, s) = setup(1, &[(10, Kind::Jest, true, 0.0)]);
+        s.lock().load.ram_free_gb = 8.0;
+        tick(&s, 100.0);
+        assert!(
+            ctl.descendants.lock().unwrap().is_empty() && ctl.killed.lock().unwrap().is_empty()
+        );
+        assert_eq!(running(&s), vec![10]);
+    }
+
+    #[test]
+    fn the_guard_off_stops_nothing() {
+        let (ctl, s) = setup(1, &[(10, Kind::Jest, true, 0.0)]);
+        s.lock().config.ram_kill_free_gb = 0.0;
+        tick(&s, 100.0);
+        assert!(ctl.descendants.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn low_ram_requeues_the_newest_rerunnable_job_old_enough_and_never_the_gate() {
+        let (ctl, s) = setup(
+            1,
+            &[
+                (10, Kind::Jest, true, 0.0),
+                (20, Kind::Jest, true, 50.0), // newest rerunnable job that is old enough
+                (30, Kind::Jest, false, 90.0), // newer, but the client cannot rerun it
+                (40, Kind::Jest, true, 95.0), // newer still, but granted 5 s ago: it has freed nothing yet
+                (50, Kind::Gate, true, 99.0),
+            ],
+        );
+        tick(&s, 100.0);
+        assert_eq!(*ctl.descendants.lock().unwrap(), vec![20]);
+        assert!(
+            ctl.killed.lock().unwrap().is_empty(),
+            "a requeue never kills the whole tree"
+        );
+        assert_eq!(running(&s), vec![10, 30, 40, 50]);
+        assert!(s.lock().sched.is_requeued(20));
+    }
+
+    #[test]
+    fn at_most_one_stop_per_minute() {
+        let (ctl, s) = setup(
+            1,
+            &[(10, Kind::Jest, true, 0.0), (20, Kind::Jest, true, 5.0)],
+        );
+        tick(&s, 100.0);
+        tick(&s, 130.0);
+        assert_eq!(*ctl.descendants.lock().unwrap(), vec![20], "spaced by 60 s");
+        tick(&s, 161.0);
+        assert_eq!(*ctl.descendants.lock().unwrap(), vec![20, 10]);
+        assert!(running(&s).is_empty());
+    }
+
+    #[test]
+    fn a_rerunnable_job_with_no_native_work_is_skipped_and_a_final_one_is_killed_instead() {
+        let (ctl, s) = setup(
+            0, // nothing native to stop anywhere (every job still waits for a lane)
+            &[
+                (10, Kind::Jest, true, 0.0),
+                (20, Kind::Jest, true, 5.0),
+                (30, Kind::Jest, false, 90.0),
+            ],
+        );
+        tick(&s, 100.0);
+        assert_eq!(
+            *ctl.descendants.lock().unwrap(),
+            vec![20, 10],
+            "both tried, newest first"
+        );
+        assert_eq!(*ctl.killed.lock().unwrap(), vec![30]);
+        assert_eq!(
+            running(&s),
+            vec![10, 20],
+            "the rerunnable jobs stay, unmarked"
+        );
+        assert!(!s.lock().sched.is_requeued(20));
+    }
+
+    #[test]
+    fn with_only_rerunnable_jobs_without_native_work_nothing_is_killed_and_the_spacing_is_not_used()
+    {
+        let (ctl, s) = setup(0, &[(10, Kind::Jest, true, 0.0)]);
+        tick(&s, 100.0);
+        tick(&s, 101.0);
+        assert_eq!(
+            *ctl.descendants.lock().unwrap(),
+            vec![10, 10],
+            "tried again at once"
+        );
+        assert!(ctl.killed.lock().unwrap().is_empty());
+        assert_eq!(running(&s), vec![10]);
+    }
+}

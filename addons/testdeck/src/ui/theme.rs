@@ -77,33 +77,6 @@ pub(crate) fn small_button(ui: &mut Ui, text: impl Into<egui::WidgetText>) -> Re
     ui.button(text)
 }
 
-/// egui's spinner drawn at 10 frames a second. `egui::Spinner` asks for a repaint every frame, which keeps the add-on
-/// redrawing at the display rate for as long as a job has no bar.
-pub(crate) fn spinner(ui: &mut Ui, size: f32) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(100));
-        let time = ui.input(|i| i.time);
-        let (start, sweep) = (
-            time * std::f64::consts::TAU,
-            240f64.to_radians() * time.sin(),
-        );
-        let radius = rect.height() / 2.0 - 2.0;
-        let points: Vec<egui::Pos2> = (0..20)
-            .map(|i| {
-                let (sin, cos) = (start + sweep * f64::from(i) / 20.0).sin_cos();
-                rect.center() + radius * egui::vec2(cos as f32, sin as f32)
-            })
-            .collect();
-        ui.painter().add(egui::Shape::line(
-            points,
-            Stroke::new(3.0_f32, ui.visuals().strong_text_color()),
-        ));
-    }
-    response
-}
-
 /// Whether a button drawn on the live pages was clicked, read through a fixed id. Auto ids there shift when an earlier
 /// widget comes or goes between frames, and a press and release on different ids is lost (seen on Kill).
 pub(crate) fn clicked(ui: &Ui, r: &Response, id: impl egui::AsIdSalt) -> bool {

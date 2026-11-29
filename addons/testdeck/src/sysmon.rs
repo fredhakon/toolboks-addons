@@ -53,7 +53,6 @@ impl LoadSource for SysMon {
         });
 
         load.per_ticket.clear();
-        crate::winproc::forget_jobs_except(&pids.iter().map(|&(_, p)| p).collect::<Vec<_>>());
         if pids.is_empty() {
             return; // The process list is the costly part; skip it when nothing runs.
         }
@@ -65,8 +64,6 @@ impl LoadSource for SysMon {
             .iter()
             .filter_map(|(pid, p)| p.parent().map(|pp| (pid.as_u32(), pp.as_u32())))
             .collect();
-        // sysinfo reports process CPU per core; the UI shows percent of the whole machine.
-        let cores = self.sys.cpus().len().max(1) as f32;
         for &(ticket, root) in pids {
             let (mut cpu, mut mem) = (0.0f32, 0u64);
             for pid in tree(root, &pairs) {
@@ -78,7 +75,8 @@ impl LoadSource for SysMon {
             load.per_ticket.insert(
                 ticket,
                 JobLoad {
-                    cpu: cpu / cores,
+                    // sysinfo reports 100 for one fully busy core.
+                    cpu: cpu / 100.0,
                     ram_mb: mem as f32 / MIB,
                 },
             );

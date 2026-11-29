@@ -367,11 +367,12 @@ pub fn forget_jobs_except(running: &[u32]) {
 /// `root`, everything in its job object, and all their descendants: the one process set of a ticket, used for
 /// RAM and CPU, affinity, priority and the orphan filter.
 pub fn tree(root: u32, pairs: &[(u32, u32)]) -> Vec<u32> {
-    if !same_process(root) {
-        return Vec::new();
+    // The job's members are process objects and stay valid after the root exits (the msys wrapper case); only the
+    // root pid itself can be reused, so only it is checked.
+    let mut roots = job_pids(root);
+    if same_process(root) {
+        roots.push(root);
     }
-    let mut roots = vec![root];
-    roots.extend(job_pids(root));
     walk(&roots, pairs)
 }
 

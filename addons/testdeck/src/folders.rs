@@ -642,6 +642,22 @@ mod tests {
         }
         assert!(outside.join("precious").exists());
         assert_eq!(s.lock().jt_cleaned.map(|c| (c.1, c.2)), Some((1, 10)));
+        // Ten days on, age no longer protects them: a junction and a folder not measured to the end still stay.
+        let sources = Sources {
+            temp: temp.clone(),
+            jobs: Vec::new(),
+        };
+        let alive = |_| false;
+        let mut ctx = sources.ctx(Busy::default(), &alive);
+        let mut left = sources.discover(&ctx);
+        measure_all(&mut left, Duration::from_secs(10));
+        ctx.now_unix = now + 10 * 86_400;
+        let link = left.iter().find(|f| f.path == junction).unwrap();
+        assert!(link.link && !auto_safe(link, &ctx));
+        let mut run = left.iter().find(|f| f.path == young).unwrap().clone();
+        assert!(auto_safe(&run, &ctx));
+        run.partial = true;
+        assert!(!auto_safe(&run, &ctx));
         std::fs::remove_dir(&junction).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }

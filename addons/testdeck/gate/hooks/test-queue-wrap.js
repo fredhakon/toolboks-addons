@@ -3,7 +3,7 @@
 // ~/.claude/gate/heavy.sh, so it waits for a queue slot; raw jest also gets the queue's worker count.
 // Every other command is passed to the RTK hook unchanged (this hook replaces the direct "rtk hook claude" entry).
 // Hook decides (Testdeck, PROMPT.md Phase 3 item 4): for a wrapped command or one that already calls jt.sh/heavy.sh,
-// ask Testdeck's /status. Slot free and queue empty: run in the foreground with a 10-minute timeout. Queued: run in
+// ask Testdeck's /status. Cores free and queue empty: run in the foreground with a 10-minute timeout. Queued: run in
 // the background so the agent gets a completion notification instead of a Bash timeout. Testdeck down: as before.
 const { spawnSync } = require('child_process');
 const http = require('http');
@@ -59,16 +59,15 @@ function decide(st, toolInput) {
   if (!st || toolInput.run_in_background) return null;
   const queue = Array.isArray(st.queue) ? st.queue : [];
   const running = Array.isArray(st.running) ? st.running : [];
-  // shortcut: /status reports no slot count; assume JT_SLOTS (default 2), 1 in user mode, until it sends free_slots.
+  // `free_cores`: the cores a new test run could get now (it needs 2). A broker without the field is judged by
+  // JT_SLOTS (default 2), 1 in user mode.
   const slots = st.user_mode ? 1 : Number(process.env.JT_SLOTS) || 2;
-  const free = typeof st.free_slots === 'number' ? st.free_slots > 0 : running.length < slots;
+  const free = typeof st.free_cores === 'number' ? st.free_cores >= 2 : running.length < slots;
   const blocked = st.paused || st.gate_asking || running.some((r) => r.kind === 'gate');
   if (free && !blocked && queue.length === 0) return toolInput.timeout ? null : { input: { timeout: 600000 } };
-  const eta = queue.length ? queue[queue.length - 1].eta_secs : null;
-  const about = typeof eta === 'number' ? `, about ${eta} s` : '';
   return {
     input: { run_in_background: true },
-    note: `Queued in Testdeck (position ${queue.length + 1}${about}); this command runs in the background; wait for its completion notification, do not poll.`,
+    note: `Queued in Testdeck (position ${queue.length + 1}); this command runs in the background; wait for its completion notification, do not poll.`,
   };
 }
 
@@ -120,7 +119,8 @@ if (require.main === module && process.argv[2] === '--self-test') {
   t('grep -iE "tsc|jt\\.sh|npm run typecheck" a.md | head', false); t('cd server && npm run typecheck | tail -3', true); g('bash jt.sh a', true); g('~/.claude/gate/jt.sh a', true);
   const dt = (st, ti, want) => { const got = JSON.stringify(decide(st, ti)?.input ?? null); if (got !== want) { console.error('FAIL decide', got, want); process.exitCode = 1; } };
   dt(null, {}, 'null'); dt({ running: [], queue: [] }, {}, '{"timeout":600000}'); dt({ running: [], queue: [] }, { timeout: 5 }, 'null');
-  dt({ running: [{}, {}], queue: [] }, {}, '{"run_in_background":true}'); dt({ running: [], queue: [{ eta_secs: 9 }] }, {}, '{"run_in_background":true}');
+  dt({ running: [{}, {}], queue: [] }, {}, '{"run_in_background":true}'); dt({ running: [], queue: [{ why: 'x' }] }, {}, '{"run_in_background":true}');
+  dt({ running: [{}, {}, {}], queue: [], free_cores: 8 }, {}, '{"timeout":600000}'); dt({ running: [], queue: [], free_cores: 1 }, {}, '{"run_in_background":true}');
   dt({ running: [{}, {}], queue: [] }, { run_in_background: true }, 'null');
   console.log(process.exitCode ? 'self-test FAIL' : 'self-test ok');
   process.exit(process.exitCode || 0);

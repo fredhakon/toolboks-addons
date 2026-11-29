@@ -52,10 +52,8 @@ pub(crate) struct QueueRow {
     pub command: String,
     pub priority: i32,
     pub waited: f64,
-    pub eta: Option<f64>,
-    /// Why a gate sits in the queue without a start time.
-    pub held: Option<String>,
-    pub expected_secs: Option<f64>,
+    /// Why it has not started, in plain words.
+    pub why: String,
 }
 
 pub(crate) struct Snapshot {
@@ -66,7 +64,8 @@ pub(crate) struct Snapshot {
     /// Suite progress of the running jest jobs.
     pub progress: HashMap<Ticket, JobProgress>,
     pub leftovers: Vec<Leftover>,
-    pub slots: u32,
+    /// Whole cores a new job could get now.
+    pub free_cores: u32,
     pub paused: bool,
     /// Manual toggle or auto-detected.
     pub user_mode: bool,
@@ -107,52 +106,24 @@ impl Hub {
                 workers: r.workers,
                 elapsed: (now - r.granted_at).max(0.0),
                 load: c.load.per_ticket.get(&r.ticket).copied(),
-                expected_secs: c.job_stats.get(&r.req.command).copied(),
+                expected_secs: c.expected_secs(&r.req),
                 below_normal: r.below_normal,
                 stalled: r.stalled,
                 cpu_mask: r.cpu_mask,
             })
             .collect();
-        let gates_held = c.env(now).gates_held;
         let queue = c
             .sched
             .queue
             .iter()
-            .map(|q| {
-                let held = if q.req.kind != Kind::Gate {
-                    None
-                } else if gates_held {
-                    Some(format!(
-                        "waits for the night window ({})",
-                        c.config.night_start
-                    ))
-                } else if c
-                    .sched
-                    .gate_snooze
-                    .get(&q.ticket)
-                    .is_some_and(|&until| now < until)
-                {
-                    Some("held by Later".to_string())
-                } else if c.sched.gate_asking == Some(q.ticket) {
-                    Some("waits for Allow".to_string())
-                } else {
-                    None
-                };
-                QueueRow {
-                    ticket: q.ticket,
-                    kind: q.req.kind,
-                    requester: q.req.requester.clone(),
-                    command: q.req.command.clone(),
-                    priority: q.req.priority,
-                    waited: (now - q.enqueued_at).max(0.0),
-                    eta: if held.is_some() {
-                        None
-                    } else {
-                        c.eta_secs(q.ticket, now)
-                    },
-                    held,
-                    expected_secs: c.job_stats.get(&q.req.command).copied(),
-                }
+            .map(|q| QueueRow {
+                ticket: q.ticket,
+                kind: q.req.kind,
+                requester: q.req.requester.clone(),
+                command: q.req.command.clone(),
+                priority: q.req.priority,
+                waited: (now - q.enqueued_at).max(0.0),
+                why: q.why.clone(),
             })
             .collect();
         Snapshot {
@@ -161,7 +132,7 @@ impl Hub {
             queue,
             progress: c.progress.clone(),
             leftovers: c.leftovers().cloned().collect(),
-            slots: c.slot_limit(),
+            free_cores: c.capacity(now).free_cores,
             paused: c.sched.paused,
             user_mode: c.user_mode(),
             user_manual: c.user_mode_manual,
@@ -189,7 +160,7 @@ pub(crate) struct Bar {
 }
 
 /// Item 1: jest uses done/expected suites; without a suite count, and for every other kind, elapsed time against the
-/// history average of the same command (held at 99% while the job still runs, since the average is a guess).
+/// history average of the same label or kind (held at 99% while the job still runs, since the average is a guess).
 pub(crate) fn job_bar(r: &RunRow, p: Option<&JobProgress>) -> Bar {
     let suites = p.and_then(|p| p.expected.filter(|e| *e > 0).map(|e| (p.done, e)));
     if let Some((done, e)) = suites {
@@ -347,13 +318,9 @@ impl TestdeckApp {
 
     fn header(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         ui.horizontal(|ui| {
-            // Idle boost runs jobs beyond the slots: say so, so "5 of 4" does not look like a bug.
-            let jobs = snap.running.iter().filter(|r| r.kind != Kind::Tsc).count();
-            let extra = jobs.saturating_sub(snap.slots as usize);
-            let extra = if extra > 0 { format!(" (+{extra} extra)") } else { String::new() };
-            ui.label(theme::mono(format!("{} of {} slots{extra} \u{B7} {} queued", snap.running.len(), snap.slots, snap.queue.len())).color(TEXT2));
+            ui.label(theme::mono(format!("{} running \u{B7} {} queued \u{B7} {} cores free", snap.running.len(), snap.queue.len(), snap.free_cores)).color(TEXT2));
             let port = snap.bound_port.unwrap_or(snap.config.port);
-            ui.label(RichText::new(format!("127.0.0.1:{port}")).small().color(TEXT3)).on_hover_text("The broker agents ask for a slot");
+            ui.label(RichText::new(format!("127.0.0.1:{port}")).small().color(TEXT3)).on_hover_text("The broker agents ask for a turn");
             if snap.config.night_window_enabled {
                 ui.label(RichText::new(format!("Gate window {}\u{2013}{}", snap.config.night_start, snap.config.night_end)).small().color(TEXT3));
             }
@@ -365,7 +332,7 @@ impl TestdeckApp {
                 if theme::small_button(ui, label).on_hover_text("A paused queue grants nothing; running jobs continue").clicked() {
                     shared.set_paused(!snap.paused);
                 }
-                let hint = "Limits Testdeck to one slot and low priority so the PC stays responsive. \
+                let hint = "Keeps more cores free and runs jobs at low priority so the PC stays responsive. \
                             Also switches on by itself when you use the keyboard or mouse (see Settings).";
                 let mut on = snap.user_manual;
                 if toolboks_shared::ui::toggle_switch(ui, &mut on).on_hover_text(hint).changed() {
@@ -377,7 +344,7 @@ impl TestdeckApp {
         });
     }
 
-    /// One strip for the states that change what the queue does: paused, user mode, old scripts holding slots.
+    /// One strip for the states that change what the queue does: paused, user mode, jobs of old scripts.
     fn banner(&self, ui: &mut egui::Ui, snap: &Snapshot) {
         ui.horizontal_wrapped(|ui| {
             if snap.paused {
@@ -395,12 +362,18 @@ impl TestdeckApp {
                     })
                 };
                 ui.label(
-                    RichText::new(format!("User mode {how}: one slot, low priority.")).color(AMBER),
+                    RichText::new(format!(
+                        "User mode {how}: {} cores kept free, low priority.",
+                        snap.config
+                            .cores_reserved
+                            .max(snap.config.cores_reserved_user)
+                    ))
+                    .color(AMBER),
                 );
             }
             if snap.foreign_busy > 0 {
                 ui.label(
-                    RichText::new(format!("{} slot(s) held by old scripts", snap.foreign_busy))
+                    RichText::new(format!("{} job(s) of old scripts run", snap.foreign_busy))
                         .color(TEXT2),
                 );
             }
@@ -528,7 +501,7 @@ pub(crate) fn short_path(p: &str) -> String {
 }
 
 /// The test load slider in the header: Light to Heavy, applied and saved at once. Custom when the limits were set by
-/// hand; the knob then sits on the preset with the nearest slot count.
+/// hand; the knob then sits on the preset with the nearest number of cores kept free.
 fn load_slider(ui: &mut egui::Ui, shared: &crate::state::Shared, cfg: &Config) {
     use crate::config::{threads, LOAD_LEVELS};
     let t = threads();
@@ -539,20 +512,17 @@ fn load_slider(ui: &mut egui::Ui, shared: &crate::state::Shared, cfg: &Config) {
     };
     let mut v = cfg.load_level.unwrap_or_else(|| {
         (0..LOAD_LEVELS.len() as u8)
-            .min_by_key(|&l| preset(l).slots.abs_diff(cfg.slots))
+            .min_by_key(|&l| preset(l).cores_reserved.abs_diff(cfg.cores_reserved))
             .unwrap_or(2)
     });
     let p = preset(v);
     let tip = format!(
-        "{}: {} job{} at once plus {} type check{}, {} workers shared (this PC has {t} threads), new jobs wait above {:.0} % CPU or below {:.0} GB free RAM",
+        "{}: {} of {t} cores kept for you, new jobs wait from {:.0} % CPU, {:.0} GB RAM kept free, at most {} workers per jest run",
         LOAD_LEVELS[v as usize],
-        p.slots,
-        if p.slots == 1 { "" } else { "s" },
-        p.tsc_slots,
-        if p.tsc_slots == 1 { "" } else { "s" },
-        p.worker_budget,
+        p.cores_reserved,
         p.cpu_threshold,
         p.ram_free_min_gb,
+        p.max_workers_per_job,
     );
     ui.label(egui::RichText::new("Test load").color(TEXT2));
     ui.spacing_mut().slider_width = 90.0;

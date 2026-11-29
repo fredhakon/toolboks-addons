@@ -184,16 +184,12 @@ fn now_cell(ui: &mut Ui, name: &str, snap: &Snapshot, progress: &HashMap<Ticket,
             .filter(|(_, q)| q.requester == name)
         {
             any = true;
-            let wait = q
-                .held
-                .clone()
-                .or_else(|| q.eta.map(|e| format!("starts in ~{}", fmt_dur(e))))
-                .unwrap_or_else(|| format!("waited {}", fmt_dur(q.waited)));
             ui.label(
                 RichText::new(format!(
-                    "waits: {} #{} \u{B7} {wait}",
+                    "waits: {} #{} \u{B7} {}",
                     kind_str(q.kind),
-                    i + 1
+                    i + 1,
+                    q.why
                 ))
                 .size(12.0)
                 .color(TEXT2),

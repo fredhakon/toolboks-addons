@@ -268,6 +268,10 @@ mod tests {
                         win_pid: Some(pid),
                         requeue_ok,
                         requeue_of: None,
+                        suites: None,
+                        max_workers: None,
+                        label: None,
+                        rdb: false,
                     },
                     workers: 1,
                     granted_at,
@@ -275,6 +279,8 @@ mod tests {
                     below_normal: false,
                     stalled: false,
                     cpu_mask: 0,
+                    used_cores: None,
+                    ram_gb: 0.0,
                 });
             }
         }

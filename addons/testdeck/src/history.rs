@@ -45,6 +45,37 @@ pub fn kind_str(k: Kind) -> &'static str {
     }
 }
 
+/// The run uses a real-database lane: the client says so, or (older clients) the command does.
+pub fn is_rdb(flag: bool, command: &str) -> bool {
+    flag || command.contains(" --rdb")
+}
+
+/// What durations are averaged by: the client's label, else the first test path of the command, else the number of
+/// files, else the command itself.
+pub fn label_of(label: Option<&str>, command: &str, suites: Option<u32>) -> String {
+    if let Some(l) = label.filter(|l| !l.is_empty()) {
+        return l.to_string();
+    }
+    command
+        .split_whitespace()
+        .map(|w| w.trim_matches(['"', '\'']))
+        .find(|w| w.contains(".test.") || w.contains(".spec.") || w.ends_with('/'))
+        .map(str::to_string)
+        .or_else(|| suites.map(|n| format!("{n} files")))
+        .unwrap_or_else(|| command.to_string())
+}
+
+/// Key of an average duration; an empty `label` is the average of the whole kind.
+pub fn stat_key(kind: Kind, rdb: bool, label: &str) -> String {
+    format!("{}\t{rdb}\t{label}", kind_str(kind))
+}
+
+fn kind_of(s: &str) -> Option<Kind> {
+    [Kind::Jest, Kind::Build, Kind::Tsc, Kind::Lint, Kind::Gate]
+        .into_iter()
+        .find(|&k| kind_str(k) == s)
+}
+
 fn reason_str(r: EndReason) -> &'static str {
     match r {
         EndReason::Released => "released",
@@ -108,6 +139,14 @@ impl History {
         // Foreign keys are per connection; the cascade removes a job's suites with the job.
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.execute_batch(SCHEMA)?;
+        // Columns added after the first release; a database that has them already says "duplicate column".
+        for column in ["label TEXT", "rdb INTEGER NOT NULL DEFAULT 0"] {
+            if let Err(e) = conn.execute(&format!("ALTER TABLE jobs ADD COLUMN {column}"), []) {
+                if !e.to_string().contains("duplicate column") {
+                    return Err(e.into());
+                }
+            }
+        }
         Ok(History {
             conn: Mutex::new(conn),
         })
@@ -123,8 +162,8 @@ impl History {
         let suites = serde_json::to_string(&j.failing_suites).unwrap_or_else(|_| "[]".into());
         tx.execute(
             "INSERT INTO jobs (ticket, kind, requester, command, cwd, workers, started_unix, ended_unix, duration_secs,
-                exit_code, end_reason, passed, failed, suites_total, failing_suites)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                exit_code, end_reason, passed, failed, suites_total, failing_suites, label, rdb)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 j.ticket,
                 kind_str(j.kind),
@@ -140,7 +179,9 @@ impl History {
                 j.passed,
                 j.failed,
                 j.suites_total,
-                suites
+                suites,
+                j.label,
+                j.rdb
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -251,12 +292,35 @@ impl History {
         log_err("job_paths", run())
     }
 
-    /// Average duration per command; a thread in `main.rs` copies it into `Core::job_stats` for the queue ETA.
+    /// Average duration of the released jobs by `stat_key`, per label and per kind; a thread in `lib.rs` copies it
+    /// into `Core::job_stats`.
     pub fn job_averages(&self) -> HashMap<String, f64> {
-        self.command_stats()
-            .into_iter()
-            .map(|s| (s.command, s.avg_secs))
-            .collect()
+        let c = self.conn();
+        let run = || -> rusqlite::Result<HashMap<String, f64>> {
+            let mut st = c.prepare_cached(
+                "SELECT kind, command, label, rdb, suites_total, duration_secs FROM jobs
+                 WHERE end_reason = 'released'",
+            )?;
+            let mut rows = st.query([])?;
+            // (seconds, runs) per key.
+            let mut sums: HashMap<String, (f64, f64)> = HashMap::new();
+            while let Some(r) = rows.next()? {
+                let Some(kind) = kind_of(&r.get::<_, String>(0)?) else {
+                    continue;
+                };
+                let command: String = r.get(1)?;
+                let label: Option<String> = r.get(2)?;
+                let rdb = is_rdb(r.get(3)?, &command);
+                let label = label_of(label.as_deref(), &command, r.get(4)?);
+                let secs: f64 = r.get(5)?;
+                for l in [label.as_str(), ""] {
+                    let sum = sums.entry(stat_key(kind, rdb, l)).or_default();
+                    *sum = (sum.0 + secs, sum.1 + 1.0);
+                }
+            }
+            Ok(sums.into_iter().map(|(k, (s, n))| (k, s / n)).collect())
+        };
+        log_err("job_averages", run())
     }
 
     /// The suite count of the newest job of this command that had one (the expected total for progress).
@@ -297,5 +361,56 @@ impl JobSink for History {
                 job.ticket
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(command: &str, secs: f64, label: Option<&str>) -> FinishedJob {
+        FinishedJob {
+            ticket: 1,
+            kind: Kind::Jest,
+            requester: "test".into(),
+            command: command.into(),
+            cwd: String::new(),
+            workers: 1,
+            started_unix: 0.0,
+            ended_unix: secs,
+            duration_secs: secs,
+            exit_code: Some(0),
+            end_reason: EndReason::Released,
+            passed: None,
+            failed: None,
+            suites_total: None,
+            failing_suites: Vec::new(),
+            label: label.map(Into::into),
+            rdb: false,
+        }
+    }
+
+    #[test]
+    fn durations_are_averaged_by_label_and_by_kind_in_an_old_database_too() {
+        let path = std::env::temp_dir().join(format!("td-history-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // A database of an earlier release has no label and rdb columns; the second open finds them added.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(SCHEMA)
+            .unwrap();
+        History::open(&path).unwrap();
+        let h = History::open(&path).unwrap();
+        // The scratch arguments differ between runs, the test path does not.
+        h.record(&job("bash /a/jt.sh --rdb db/a.test.ts /tmp/1", 10.0, None));
+        h.record(&job("bash /b/jt.sh --rdb db/a.test.ts /tmp/2", 30.0, None));
+        h.record(&job("npx jest", 100.0, Some("all")));
+        let avg = h.job_averages();
+        assert_eq!(avg[&stat_key(Kind::Jest, true, "db/a.test.ts")], 20.0);
+        assert_eq!(avg[&stat_key(Kind::Jest, true, "")], 20.0);
+        assert_eq!(avg[&stat_key(Kind::Jest, false, "all")], 100.0);
+        assert_eq!(label_of(None, "jt.sh --files-from x", Some(4)), "4 files");
+        drop(h);
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -4,7 +4,8 @@ use crate::config::Config;
 use crate::mirror::Mirror;
 use crate::progress::JobProgress;
 use crate::scheduler::{
-    EndReason, Env, Finished, Kind, Poll, Request, Scheduler, Secs, Ticket, DEFAULT_EXPECTED_SECS,
+    owner_cores, Capacity, EndReason, Env, Finished, Kind, Poll, Request, Scheduler, Secs, Ticket,
+    MAX_RUNNING,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -199,6 +200,8 @@ pub struct FinishedJob {
     pub failed: Option<u32>,
     pub suites_total: Option<u32>,
     pub failing_suites: Vec<String>,
+    pub label: Option<String>,
+    pub rdb: bool,
 }
 
 pub trait JobSink: Send + Sync {
@@ -247,12 +250,16 @@ pub struct Core {
     pub ended: Vec<Leftover>,
     /// (time, job CPU seconds) of the last sample per running ticket.
     meter: HashMap<Ticket, (Secs, f64)>,
-    /// Average duration per command, filled from history; feeds the ETA.
+    /// Average durations by `history::stat_key`, filled from history; the expected time of a job.
     pub job_stats: HashMap<String, Secs>,
     /// The tray toggle.
     pub user_mode_manual: bool,
     pub idle_secs: Option<u64>,
     pub foreign_busy: u32,
+    /// See `Env::stale_jobs`; counted at each admission.
+    pub stale_jobs: u32,
+    /// Logical CPU cores of this PC.
+    pub cores: u32,
     pub mirror: Mirror,
     /// The port the listener is bound to (differs from `config.port` when that is 0).
     pub bound_port: Option<u16>,
@@ -268,19 +275,17 @@ impl Core {
                     .is_some_and(|s| s < u64::from(self.config.idle_minutes) * 60))
     }
 
-    pub fn expected_secs(&self, command: &str) -> Secs {
-        self.job_stats
-            .get(command)
+    /// The usual duration of this work: of its label, else of its kind (with or without a database lane).
+    pub fn expected_secs(&self, req: &Request) -> Option<Secs> {
+        let rdb = crate::history::is_rdb(req.rdb, &req.command);
+        let label = crate::history::label_of(req.label.as_deref(), &req.command, req.suites);
+        [label.as_str(), ""]
+            .iter()
+            .find_map(|l| {
+                self.job_stats
+                    .get(&crate::history::stat_key(req.kind, rdb, l))
+            })
             .copied()
-            .unwrap_or(DEFAULT_EXPECTED_SECS)
-    }
-
-    pub fn slot_limit(&self) -> u32 {
-        if self.user_mode() {
-            1
-        } else {
-            self.config.slots.max(1)
-        }
     }
 
     pub fn env(&self, now: Secs) -> Env {
@@ -290,6 +295,7 @@ impl Core {
             ram_free_gb: self.load.ram_free_gb,
             user_mode: self.user_mode(),
             foreign_busy: self.foreign_busy,
+            stale_jobs: self.stale_jobs,
             gates_held: self.config.night_window_enabled
                 && !crate::scheduler::in_window(
                     crate::winproc::local_minutes(),
@@ -297,13 +303,13 @@ impl Core {
                     &self.config.night_end,
                 ),
             gate_ask: self.config.gate_ask_in_user_mode && self.user_mode(),
-            cores: crate::config::threads(),
+            cores: self.cores,
         }
     }
 
-    pub fn eta_secs(&self, t: Ticket, now: Secs) -> Option<Secs> {
-        self.sched
-            .eta_secs(t, now, self.slot_limit(), &|c| self.expected_secs(c))
+    /// What is free right now.
+    pub fn capacity(&self, now: Secs) -> Capacity {
+        self.sched.capacity(&self.config, &self.env(now))
     }
 
     /// The leftovers to show.
@@ -374,11 +380,7 @@ impl Core {
     /// they change (`force`: whatever was set before).
     fn apply_limits(&mut self, ctl: &dyn ProcCtl, t: Ticket, force: bool) {
         let below = self.user_mode();
-        let shared = if self.config.cpu_cap {
-            shared_mask(crate::config::threads())
-        } else {
-            0
-        };
+        let shared = shared_mask(self.cores, owner_cores(&self.config, below, self.cores));
         let Some(r) = self.sched.running.iter_mut().find(|r| r.ticket == t) else {
             return;
         };
@@ -431,16 +433,18 @@ impl Core {
 
 const MIB: f32 = 1024.0 * 1024.0;
 
-/// Every logical core but 0 and 1 (one physical core stays free for Windows and the UI); 0 = no lock, on a PC with
-/// nothing to spare.
-fn shared_mask(cores: u32) -> u64 {
+/// Every logical core but the lowest `keep`, which stay free for the owner; 0 = no lock.
+fn shared_mask(cores: u32, keep: u32) -> u64 {
     let n = cores.min(64);
-    if n <= 2 {
+    if keep == 0 || keep >= n {
         0
     } else {
-        (u64::MAX >> (64 - n)) & !0b11
+        (u64::MAX >> (64 - n)) & (u64::MAX << keep)
     }
 }
+
+/// Time constant of the smoothing of a job's measured cores.
+const SMOOTH_SECS: Secs = 5.0;
 
 pub struct AppState {
     pub core: Mutex<Core>,
@@ -478,6 +482,8 @@ impl AppState {
             user_mode_manual: false,
             idle_secs: deps.idle.idle_secs(),
             foreign_busy: 0,
+            stale_jobs: 0,
+            cores: crate::config::threads(),
             bound_port: None,
         };
         Arc::new(Self {
@@ -516,6 +522,12 @@ impl AppState {
     /// Runs admission and mirrors each grant into the slot dir; returns how many jobs it granted.
     fn admit_locked(c: &mut Core, now: Secs, proc_ctl: &dyn ProcCtl) -> usize {
         c.foreign_busy = c.mirror.foreign_busy();
+        c.stale_jobs = c
+            .ended
+            .iter()
+            .filter(|e| e.reason == EndReason::Stale)
+            .filter(|e| proc_ctl.usage(e.ticket).is_some_and(|u| u.processes > 0))
+            .count() as u32;
         let env = c.env(now);
         let grants = c.sched.admit(&c.config, &env);
         for &(t, _) in &grants {
@@ -527,7 +539,7 @@ impl AppState {
                     c.track(proc_ctl, t, pid, now);
                 }
                 // shortcut: when an old script took the slot dir first, the grant stands without a mirror dir.
-                c.mirror.grant(t, gate, c.config.slots, shell_pid, win_pid);
+                c.mirror.grant(t, gate, MAX_RUNNING, shell_pid, win_pid);
             }
         }
         grants.len()
@@ -546,24 +558,21 @@ impl AppState {
         out
     }
 
-    pub fn acquire(&self, req: Request) -> Ticket {
+    pub fn acquire(&self, mut req: Request) -> Ticket {
+        // A client that does not count its test files: the last run of the same command did.
+        if req.kind == Kind::Jest && req.suites.is_none() {
+            req.suites = self.sink.last_suite_total(&req.command);
+        }
         self.with_admit(|c, now| {
             let gate_first = c.config.gate_first;
             c.sched.enqueue(req, now, gate_first)
         })
     }
 
-    /// The ticket's state and, while it waits, its ETA in seconds.
-    pub fn poll(&self, t: Ticket) -> (Poll, Option<Secs>) {
+    /// The ticket's state.
+    pub fn poll(&self, t: Ticket) -> Poll {
         let now = self.now();
-        let mut g = self.lock();
-        let p = g.sched.poll(t, now);
-        let eta = if matches!(p, Poll::Waiting { .. }) {
-            g.eta_secs(t, now)
-        } else {
-            None
-        };
-        (p, eta)
+        self.lock().sched.poll(t, now)
     }
 
     pub fn started(&self, t: Ticket, win_pid: Option<u32>, log_glob: Option<String>) -> bool {
@@ -712,16 +721,21 @@ impl AppState {
             let (user_before, queued_before) = (c.user_mode(), c.sched.queue.len());
             load.per_ticket.clear();
             for (t, u) in usage {
-                if !c.sched.running.iter().any(|r| r.ticket == t) {
+                let Some(r) = c.sched.running.iter_mut().find(|r| r.ticket == t) else {
                     continue;
-                }
+                };
+                r.ram_gb = u.ram_bytes as f32 / MIB / 1024.0;
                 let (at, cpu_secs) = c
                     .meter
                     .insert(t, (now, u.cpu_secs))
                     .unwrap_or((now, u.cpu_secs));
                 // A baseline taken after this tick read its clock gives no interval yet.
                 let cores = if now > at {
-                    ((u.cpu_secs - cpu_secs) / (now - at)).max(0.0)
+                    let cores = ((u.cpu_secs - cpu_secs) / (now - at)).max(0.0);
+                    let weight = ((now - at) / (now - at + SMOOTH_SECS)) as f32;
+                    let before = r.used_cores.unwrap_or(cores as f32);
+                    r.used_cores = Some(before + (cores as f32 - before) * weight);
+                    cores
                 } else {
                     0.0
                 };
@@ -860,6 +874,8 @@ impl AppState {
             failed: None,
             suites_total: None,
             failing_suites: Vec::new(),
+            label: r.req.label.clone(),
+            rdb: r.req.rdb,
         };
         if let Some(res) = r
             .req
@@ -876,7 +892,8 @@ impl AppState {
         self.toast_end(&job);
     }
 
-    /// `GET /status`: running jobs, queue with position and ETA, paused, user mode, load, and a one-line summary.
+    /// `GET /status`: running jobs, queue with position and wait reason, paused, user mode, load, what is free
+    /// and a one-line summary.
     pub fn status_json(&self) -> serde_json::Value {
         let now = self.now();
         let c = self.lock();
@@ -892,7 +909,7 @@ impl AppState {
                     "stalled": r.stalled,
                     "cores": c.load.per_ticket.get(&r.ticket).map(|l| l.cpu),
                     "ram_mb": c.load.per_ticket.get(&r.ticket).map(|l| l.ram_mb),
-                    "progress": c.progress.get(&r.ticket),
+                    "progress": c.progress.get(&r.ticket), "label": r.req.label, "rdb": r.req.rdb,
                 })
             })
             .collect();
@@ -905,7 +922,7 @@ impl AppState {
                 json!({
                     "ticket": q.ticket, "kind": q.req.kind, "requester": q.req.requester, "command": q.req.command,
                     "priority": q.req.priority, "position": i + 1,
-                    "eta_secs": c.eta_secs(q.ticket, now).map(|e| e.round() as u64),
+                    "why": q.why, "label": q.req.label, "rdb": q.req.rdb,
                 })
             })
             .collect();
@@ -919,31 +936,10 @@ impl AppState {
             c.load.cpu_avg,
             c.load.ram_free_gb
         );
-        // Slots a new non-gate request could take right now (the PreToolUse hook reads it); load limits not included.
-        let limit = if user_mode {
-            1
-        } else {
-            c.config.slots as usize
-        };
-        let gate_running = c
-            .sched
-            .running
-            .iter()
-            .any(|r| r.req.kind == crate::scheduler::Kind::Gate);
-        let free_slots = if c.sched.paused || gate_running {
-            0
-        } else {
-            let tsc = c
-                .sched
-                .running
-                .iter()
-                .filter(|r| r.req.kind == crate::scheduler::Kind::Tsc)
-                .count();
-            limit.saturating_sub(running.len() - tsc + c.foreign_busy as usize)
-        };
+        let capacity = c.capacity(now);
         json!({
             "line": line, "paused": c.sched.paused, "user_mode": user_mode, "foreign_busy": c.foreign_busy,
-            "free_slots": free_slots,
+            "free_cores": capacity.free_cores, "capacity": capacity,
             "load": { "cpu_avg": c.load.cpu_avg, "ram_free_gb": c.load.ram_free_gb },
             "running": running, "queue": queue,
             "leftovers": c.leftovers().collect::<Vec<_>>(),
@@ -1047,11 +1043,10 @@ mod tests {
         }
     }
 
-    /// `acquire` without the spacing between load-based grants.
+    /// `acquire` that must be granted at once.
     fn grant(s: &Shared, req: Request) -> Ticket {
-        s.lock().sched.forget_grant_time();
         let t = s.acquire(req);
-        assert!(matches!(s.poll(t).0, Poll::Granted { .. }));
+        assert_eq!(s.poll(t), Poll::Granted { workers: 1 });
         t
     }
 
@@ -1069,19 +1064,19 @@ mod tests {
     }
 
     #[test]
-    fn every_job_but_the_gate_gets_the_same_cores_and_user_mode_lowers_all() {
-        assert_eq!(shared_mask(32), 0xffff_fffc);
-        assert_eq!(shared_mask(64), !0b11);
-        assert_eq!(shared_mask(2), 0);
+    fn the_job_mask_follows_the_reserved_cores_and_user_mode_lowers_all() {
+        assert_eq!(shared_mask(32, 2), 0xffff_fffc);
+        assert_eq!(shared_mask(64, 4), !0b1111);
+        assert_eq!(shared_mask(32, 0), 0);
+        assert_eq!(shared_mask(2, 2), 0);
         let rec = Arc::new(Recorder::default());
         let s = state_with(rec.clone());
-        let mask = shared_mask(crate::config::threads());
         let a = grant(&s, request(Some(11)));
         let b = grant(&s, request(Some(12)));
         let calls = rec.took();
         for t in [a, b] {
             assert!(
-                calls.contains(&format!("limit {t} {mask:x} false")),
+                calls.contains(&format!("limit {t} fffffffc false")),
                 "{calls:?}"
             );
         }
@@ -1093,21 +1088,69 @@ mod tests {
         );
         s.set_user_mode(true);
         s.tick();
-        assert!(rec.took().contains(&format!("limit {a} {mask:x} true")));
-        s.lock().config.cpu_cap = false;
+        assert!(rec.took().contains(&format!("limit {a} fffffff0 true")));
+        {
+            let mut c = s.lock();
+            (c.config.cores_reserved, c.config.cores_reserved_user) = (0, 0);
+        }
         s.tick();
         assert!(rec.took().contains(&format!("limit {b} 0 true")));
         s.release(a, None);
         s.release(b, None);
         {
             let mut c = s.lock();
-            c.config.cpu_cap = true;
+            c.config.cores_reserved = 2;
             c.config.gate_ask_in_user_mode = false;
         }
         let mut gate = request(Some(13));
         gate.kind = Kind::Gate;
         let g = grant(&s, gate);
         assert!(rec.took().contains(&format!("limit {g} 0 true")));
+    }
+
+    #[test]
+    fn the_tick_measures_cores_and_ram_and_a_stale_job_still_counts() {
+        let rec = Arc::new(Recorder::default());
+        let s = state_with(rec.clone());
+        s.acquire(request(Some(22)));
+        let t = s.lock().sched.running[0].ticket;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        rec.job(t, 0.01, &[22]);
+        s.tick();
+        {
+            let c = s.lock();
+            let r = &c.sched.running[0];
+            assert!(r.used_cores.is_some_and(|u| u > 0.0), "{r:?}");
+            assert_eq!(r.ram_gb, 3.0 / 1024.0);
+        }
+        let timeout = s.lock().config.heartbeat_timeout_secs as Secs;
+        s.lock().sched.running[0].last_heartbeat -= timeout + 1.0;
+        s.tick();
+        let now = s.now();
+        let c = s.lock();
+        assert!(c.sched.running.is_empty());
+        let free = c.capacity(now);
+        assert_eq!((c.stale_jobs, free.jobs, free.cores_jobs), (1, 1, 0.5));
+    }
+
+    struct Suites;
+    impl JobSink for Suites {
+        fn record(&self, _job: &FinishedJob) {}
+        fn last_suite_total(&self, _command: &str) -> Option<u32> {
+            Some(3)
+        }
+    }
+
+    #[test]
+    fn a_client_without_a_suite_count_gets_the_one_of_the_last_run() {
+        let mut deps = Deps::fake();
+        deps.sink = Arc::new(Suites);
+        let s = state_from(deps);
+        let t = s.acquire(Request {
+            max_workers: None,
+            ..request(None)
+        });
+        assert_eq!(s.poll(t), Poll::Granted { workers: 3 });
     }
 
     #[test]
@@ -1235,6 +1278,11 @@ mod tests {
     fn state_with(ctl: Arc<dyn ProcCtl>) -> Shared {
         let mut deps = Deps::fake();
         deps.proc_ctl = ctl;
+        state_from(deps)
+    }
+
+    /// A broker on a 32 core PC.
+    fn state_from(deps: Deps) -> Shared {
         // A scratch mirror dir: the default one is the real machine-wide slot dir, whose busy slots would block a grant.
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let config = Config {
@@ -1248,7 +1296,9 @@ mod tests {
                 .into_owned(),
             ..Config::default()
         };
-        AppState::new(config, None, deps)
+        let s = AppState::new(config, None, deps);
+        s.lock().cores = 32;
+        s
     }
 
     fn request(win_pid: Option<u32>) -> Request {
@@ -1263,6 +1313,10 @@ mod tests {
             win_pid,
             requeue_ok: false,
             requeue_of: None,
+            suites: None,
+            max_workers: Some(1),
+            label: None,
+            rdb: false,
         }
     }
 
@@ -1271,7 +1325,7 @@ mod tests {
         let rec = Arc::new(Recorder::default());
         let s = state_with(rec.clone());
         let t = s.acquire(request(Some(4242)));
-        assert!(matches!(s.poll(t).0, Poll::Granted { .. }));
+        assert!(matches!(s.poll(t), Poll::Granted { .. }));
         assert_eq!(rec.took()[0], format!("track {t} 4242"));
         // No Windows pid (old client or non-Windows shell): nothing to track.
         s.acquire(request(None));
@@ -1319,7 +1373,7 @@ mod tests {
         });
         let s = state_with(p.clone());
         let t = s.acquire(request(Some(5000)));
-        assert!(matches!(s.poll(t).0, Poll::Granted { .. }));
+        assert!(matches!(s.poll(t), Poll::Granted { .. }));
         *p.state.lock().unwrap() = Some((s.clone(), t));
         (p, s, t)
     }

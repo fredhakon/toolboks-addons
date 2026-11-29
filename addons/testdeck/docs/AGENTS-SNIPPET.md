@@ -8,8 +8,8 @@ This PC runs a machine-wide queue for heavy work. It applies to every agent (Cla
 - Never run these commands raw, and never run several of them in parallel to get around the queue.
 
 What the output lines mean:
-- `queue: waiting in Testdeck, position P, about S s` or `queue: waiting for a free test slot`: your job waits for a
-  slot. This is normal. Wait; do not cancel and retry.
+- `queue: waiting in Testdeck, position P, ...` or `queue: waiting for a free test slot`: your job waits for its
+  turn. This is normal. Wait; do not cancel and retry.
 - `testdeck: request cancelled in the Testdeck queue`: the owner cancelled it. Do not retry unless asked.
 - `testdeck: lost the broker while waiting; using the file queue`: Testdeck stopped; the old file queue takes over.
 - `testdeck: low RAM, this run was stopped and requeued`: the run restarts by itself. Keep waiting.
@@ -20,7 +20,7 @@ What the output lines mean:
   `jt: known red on staging: <suite>` (also fails on a clean staging, not caused by you).
 
 How to wait:
-- Claude Code: a hook decides. When a slot is free your command runs in the foreground with a 10-minute timeout;
+- Claude Code: a hook decides. When cores are free your command runs in the foreground with a 10-minute timeout;
   when it would queue, the hook moves it to the background. Then wait for the completion notification; do not poll.
 - Other agents: run these commands in the background or with a long timeout (at least 15 minutes), and wait for
   them to finish. Do not poll in a tight loop.

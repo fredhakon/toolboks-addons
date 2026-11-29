@@ -151,7 +151,7 @@ fn start() -> anyhow::Result<Core> {
         load: Box::new(sysmon::SysMon::default()),
     };
     let shared = AppState::new(config, Some(path), deps);
-    // Every 30 s: the per-command averages the queue ETA reads, so it does not need a page open.
+    // Every 30 s: the average durations the progress bars read, so it does not need a page open.
     let (s, h) = (shared.clone(), history.clone());
     std::thread::spawn(move || loop {
         let stats = h.job_averages();
@@ -282,7 +282,7 @@ impl NativeAddon for Testdeck {
         if c.user_mode() {
             items.push(StatusItem {
                 text: "User mode".into(),
-                tooltip: Some("One slot, low priority".into()),
+                tooltip: Some("More cores kept free, low priority".into()),
             });
         }
         if asking {

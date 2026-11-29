@@ -34,24 +34,18 @@ pub(crate) fn show(ui: &mut Ui, st: &mut State, current: &Config, shared: &Share
     let room = (ui.available_height() - 40.0).max(120.0);
     egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(room).show(ui, |ui| {
         section(ui, "scheduling", "Scheduling", |ui| {
-            num(ui, "Slots", "Jobs that may run at the same time", &mut d.slots, 1..=8, "");
-            let auto = crate::scheduler::worker_budget(&Config { worker_budget: 0, ..Config::default() }, crate::config::threads());
-            let hint = format!("Shared by the running jobs: a job alone gets all of them, the gate always does. 0 uses every core but two ({auto} here)");
-            num(ui, "Worker budget", &hint, &mut d.worker_budget, 0..=64, "");
-            row(ui, "RAM per worker", "A job gets no more workers than free RAM above \"Free RAM needed\" allows", |ui| {
+            row(ui, "RAM per worker", "A job gets no more workers than the free RAM above the reserve allows", |ui| {
                 ui.add(DragValue::new(&mut d.ram_per_worker_gb).range(0.1..=8.0).speed(0.05).fixed_decimals(2).suffix(" GB"));
             });
-            num(ui, "Workers in user mode", "Fewest workers a job gets while you are using the PC", &mut d.workers_user_mode, 1..=8, "");
-            flag(ui, "Use idle cores in user mode", "A job gets as many workers as there are idle cores (core 0 stays free) and runs at below-normal priority; off keeps it at the number above", &mut d.workers_user_mode_idle);
-            flag(ui, "Start extra jobs on an idle PC", "While jobs wait and the CPU average is under half of the CPU limit, start up to as many extra jobs as there are slots, one per 20 s (not --rdb jobs, not in user mode, not while a gate waits)", &mut d.idle_boost);
             flag(ui, "Gate waits for the whole PC", "A gate job starts only when nothing else runs", &mut d.gate_exclusive);
             flag(ui, "Gate goes first", "Gate jobs jump the queue", &mut d.gate_first);
-            flag(ui, "Keep cores 0 and 1 free", "Every job but the gate runs on the other cores, so Windows and your own work keep one physical core", &mut d.cpu_cap);
             flag(ui, "End leftover processes", "Processes still running 30 s after their job ended its turn are ended once its shell is gone; off only lists them on Overview", &mut d.kill_leftovers);
         });
         section(ui, "limits", "Load limits", |ui| {
+            num(ui, "Cores kept for you", "No job but the gate runs on these cores or reserves them", &mut d.cores_reserved, 0..=64, "");
             pct(ui, "CPU limit", "New jobs wait while the 10 s CPU average is above this", &mut d.cpu_threshold);
-            gb(ui, "Free RAM needed", "New jobs wait while free RAM is below this", &mut d.ram_free_min_gb);
+            gb(ui, "RAM reserve", "New jobs wait while free RAM is below this plus what they need", &mut d.ram_free_min_gb);
+            num(ui, "Workers per jest run, at most", "A script that sends no cap of its own never gets more than 8", &mut d.max_workers_per_job, 1..=32, "");
         });
         section(ui, "disk", "Disk", |ui| {
             row(ui, "Warn above", "The Disk page shows a warning when jest folders use more than this", |ui| {
@@ -69,6 +63,7 @@ pub(crate) fn show(ui: &mut Ui, st: &mut State, current: &Config, shared: &Share
             if !d.auto_user_mode {
                 ui.disable();
             }
+            num(ui, "Cores kept free in user mode", "Used instead of \"Cores kept for you\" when larger; running jobs keep their workers", &mut d.cores_reserved_user, 0..=64, "");
             num(ui, "Input counts for", "Minutes after the last input that still count as using the PC", &mut d.idle_minutes, 1..=240, " min");
         });
         section(ui, "savers", "Token savers", |ui| {

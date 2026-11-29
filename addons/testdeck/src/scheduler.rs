@@ -1,5 +1,6 @@
 //! Pure queue and admission logic. No IO and no clock: callers pass the time (`Secs` on their own monotonic
-//! clock) and the machine load in, so every rule in docs/PLAN.md "Admission rules" stays deterministic.
+//! clock) and the machine load in, so every admission rule stays deterministic. A job starts when its cores fit in
+//! the free cores and its RAM fits above the reserve; `Scheduler::capacity` answers every "what is free" question.
 use crate::config::Config;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -10,19 +11,22 @@ pub type Secs = f64;
 
 /// A queued ticket that is not re-polled for this long is dropped (the client is gone).
 pub const QUEUE_POLL_TIMEOUT: Secs = 30.0;
-/// When nothing runs, the head is granted after waiting this long, whatever the load.
+/// A head that waited this long is granted the fewest workers although other programs keep the CPU busy; with
+/// nothing running, whatever the load.
 pub const STARVATION_SECS: Secs = 120.0;
-/// At most one load-based grant per this many seconds: the CPU average needs time to see the new job.
-pub const GRANT_SPACING_SECS: Secs = 3.0;
-/// Idle boost: at most one extra grant per this many seconds (twice the 10 s CPU window), so the average sees it.
-pub const BOOST_SPACING_SECS: Secs = 20.0;
-/// Idle boost: free RAM needed above `ram_free_min_gb` to start one more job.
-const BOOST_RAM_MARGIN_GB: f32 = 4.0;
+/// A job reserves its granted workers' cores until it has run this long, then what it is measured to use.
+pub const CORE_RESERVE_SECS: Secs = 20.0;
+/// A job's expected RAM that it does not use yet stays reserved this long.
+pub const RAM_PROMISE_SECS: Secs = 60.0;
+/// Safety cap on jobs running at once, whatever is free.
+pub const MAX_RUNNING: u32 = 12;
+/// Cores a running job reserves at least, also while it only waits (for a database lane, say).
+const MIN_JOB_CORES: f32 = 0.5;
+/// `jt.sh` never starts jest with more workers than this unless the client says otherwise (`max_workers`).
+const CLIENT_WORKER_CAP: u32 = 8;
 /// A running ticket whose Windows pid is dead is released once its heartbeats are this late (clients beat every
 /// 5 s, so two beats may be lost or slow).
 pub const DEAD_PID_GRACE_SECS: Secs = 12.0;
-/// Expected duration of a command without history.
-pub const DEFAULT_EXPECTED_SECS: Secs = 120.0;
 /// "Later" on the gate ask holds the gate this long.
 pub const GATE_SNOOZE_SECS: Secs = 1800.0;
 /// How long a cancelled ticket still answers "cancelled" to a re-poll.
@@ -71,6 +75,18 @@ pub struct Request {
     /// This request replaces a ticket that was stopped for low RAM; it goes to the queue head.
     #[serde(default)]
     pub requeue_of: Option<Ticket>,
+    /// Test files the run names; it gets no more workers than that.
+    #[serde(default)]
+    pub suites: Option<u32>,
+    /// The client's own worker cap.
+    #[serde(default)]
+    pub max_workers: Option<u32>,
+    /// Short name of the work; history averages durations by it.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// The run uses a real-database lane.
+    #[serde(default)]
+    pub rdb: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -80,6 +96,8 @@ pub struct Queued {
     pub seq: u64,
     pub enqueued_at: Secs,
     pub last_poll: Secs,
+    /// Why it has not started, in plain words (set by `admit`).
+    pub why: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -95,6 +113,10 @@ pub struct Running {
     pub stalled: bool,
     /// CPU cores the job object is limited to (bit n = core n); 0 = no limit.
     pub cpu_mask: u64,
+    /// Smoothed cores in use, from the job object (set by the tick); None until measured.
+    pub used_cores: Option<f32>,
+    /// RAM of the job's processes at the last tick.
+    pub ram_gb: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +146,8 @@ pub struct Env {
     pub user_mode: bool,
     /// Slot dirs held by scripts that do not know the broker.
     pub foreign_busy: u32,
+    /// Ended jobs that lost their heartbeat and still have processes: they count as running jobs.
+    pub stale_jobs: u32,
     /// Night window on and now outside it: queued gates are skipped.
     pub gates_held: bool,
     /// User mode with `gate_ask_in_user_mode`: a gate that could start waits for Allow.
@@ -132,35 +156,80 @@ pub struct Env {
     pub cores: u32,
 }
 
-/// Workers the running jobs share: the configured budget, or every logical core but two (one physical core stays free
-/// for Windows and the UI).
-pub fn worker_budget(cfg: &Config, cores: u32) -> u32 {
-    if cfg.worker_budget > 0 {
-        cfg.worker_budget
+/// What is free right now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct Capacity {
+    /// Cores kept for the owner.
+    pub cores_owner: u32,
+    /// All cores but those.
+    pub cores_usable: u32,
+    /// Cores the Testdeck jobs reserve.
+    pub cores_jobs: f32,
+    /// Cores other programs keep busy.
+    pub cores_other: f32,
+    pub cores_free: f32,
+    /// RAM reserved for young jobs that they do not use yet.
+    pub ram_promised_gb: f32,
+    /// Free RAM above the reserve and the promises; negative when short.
+    pub ram_free_gb: f32,
+    /// Jobs that count towards `MAX_RUNNING`.
+    pub jobs: u32,
+    /// Whole cores a new test run could get now; 0 when the queue is closed to it whatever its size.
+    pub free_cores: u32,
+}
+
+/// Cores kept free for the owner (more in user mode), never so many that fewer than 2 are left.
+pub fn owner_cores(cfg: &Config, user_mode: bool, cores: u32) -> u32 {
+    let keep = if user_mode {
+        cfg.cores_reserved.max(cfg.cores_reserved_user)
     } else {
-        cores.saturating_sub(2).max(1)
+        cfg.cores_reserved
+    };
+    keep.min(cores.saturating_sub(2))
+}
+
+/// Type checks and builds need a flat amount of RAM; the other kinds need it per worker.
+fn flat_ram(kind: Kind) -> bool {
+    matches!(kind, Kind::Tsc | Kind::Build)
+}
+
+/// The most workers a request can use.
+fn worker_cap(cfg: &Config, req: &Request) -> u32 {
+    if req.kind == Kind::Tsc {
+        return 1;
+    }
+    let suites = req.suites.filter(|_| req.kind == Kind::Jest);
+    cfg.max_workers_per_job
+        .min(req.max_workers.unwrap_or(CLIENT_WORKER_CAP))
+        .min(suites.unwrap_or(u32::MAX))
+        .max(1)
+}
+
+fn reserved_cores(r: &Running, now: Secs) -> f32 {
+    let used = r.used_cores.unwrap_or(0.0).max(MIN_JOB_CORES);
+    if now - r.granted_at < CORE_RESERVE_SECS {
+        used.max(r.workers as f32)
+    } else {
+        used
     }
 }
 
-/// Jobs that share the worker budget: everything but type checks (one core each, own lane) and the gate (alone).
-/// A job granted beside others gets this many times its fair share of workers (at most the budget). Free RAM still
-/// caps each grant; the jobs share one core mask (`state.rs`), so Windows balances them.
-const SPLIT_OVERSUB: u32 = 2;
-
-/// Cores the PC leaves idle by the 10 s CPU average, minus core 0, which stays free for Windows and the UI.
-fn idle_cores(env: &Env) -> u32 {
-    let idle = env.cores as f32 * (100.0 - env.cpu_avg).clamp(0.0, 100.0) / 100.0;
-    (idle.floor() as u32).saturating_sub(1)
-}
-
-fn shares_budget(kind: Kind) -> bool {
-    !matches!(kind, Kind::Tsc | Kind::Gate)
+fn promised_ram(cfg: &Config, r: &Running, now: Secs) -> f32 {
+    if now - r.granted_at >= RAM_PROMISE_SECS {
+        return 0.0;
+    }
+    let need = if flat_ram(r.req.kind) {
+        cfg.ram_flat_gb
+    } else {
+        r.workers as f32 * cfg.ram_per_worker_gb
+    };
+    (need - r.ram_gb).max(0.0)
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Poll {
     Granted { workers: u32 },
-    Waiting { position: usize },
+    Waiting { position: usize, why: String },
     Cancelled { reason: String },
     Unknown,
 }
@@ -173,9 +242,6 @@ pub struct Scheduler {
     pub paused: bool,
     next_ticket: Ticket,
     next_seq: u64,
-    last_load_grant: Option<Secs>,
-    /// Time of the last grant beyond `slots` (idle boost).
-    last_boost_grant: Option<Secs>,
     cancelled: HashMap<Ticket, (String, Secs)>,
     /// Tickets stopped for low RAM; their heartbeat answers "requeue" for a while.
     requeued: HashMap<Ticket, Secs>,
@@ -225,6 +291,7 @@ impl Scheduler {
             seq,
             enqueued_at: now,
             last_poll: now,
+            why: String::new(),
         };
         if q.req.requeue_of.is_some() {
             self.queue.insert(0, q);
@@ -250,7 +317,10 @@ impl Scheduler {
         }
         if let Some(i) = self.index(t) {
             self.queue[i].last_poll = now;
-            return Poll::Waiting { position: i + 1 };
+            return Poll::Waiting {
+                position: i + 1,
+                why: self.queue[i].why.clone(),
+            };
         }
         match self.cancelled.get(&t) {
             Some((reason, _)) => Poll::Cancelled {
@@ -260,133 +330,146 @@ impl Scheduler {
         }
     }
 
-    /// Workers for the head of the queue, of `kind`, called before it leaves the queue. jest cannot change its worker
-    /// count once started, so the split is decided here: the gate, or a job alone with nothing waiting behind it, gets
-    /// the whole budget; otherwise the budget is split evenly between the jobs that run or will run beside it (at most
-    /// `slots`), times `SPLIT_OVERSUB`: the count is fixed for the life of the job but its cores are not (every job
-    /// may use every core but 0 and 1). In user mode the
-    /// count follows the measured idle cores (core 0 stays free), at least `workers_user_mode`. Free RAM caps the count.
-    fn workers_for(&self, cfg: &Config, env: &Env, kind: Kind) -> u32 {
-        if kind == Kind::Tsc {
-            return 1;
+    /// What is free right now. Cores: all but the owner's, minus what the jobs reserve, minus what other programs
+    /// keep busy (the machine's average minus the measured jobs). RAM: free, minus the reserve and the promises.
+    pub fn capacity(&self, cfg: &Config, env: &Env) -> Capacity {
+        let cores_owner = owner_cores(cfg, env.user_mode, env.cores);
+        let cores_usable = env.cores - cores_owner;
+        let reserved: f32 = self
+            .running
+            .iter()
+            .map(|r| reserved_cores(r, env.now))
+            .sum();
+        let cores_jobs = reserved + env.stale_jobs as f32 * MIN_JOB_CORES;
+        let measured: f32 = self.running.iter().filter_map(|r| r.used_cores).sum();
+        let busy = env.cpu_avg / 100.0 * env.cores as f32;
+        let cores_other = (busy - measured).max(0.0);
+        let cores_free = (cores_usable as f32 - cores_jobs - cores_other).max(0.0);
+        let ram_promised_gb: f32 = self
+            .running
+            .iter()
+            .map(|r| promised_ram(cfg, r, env.now))
+            .sum();
+        let ram_free_gb = env.ram_free_gb - cfg.ram_free_min_gb - ram_promised_gb;
+        let jobs = (self.running.len() as u32)
+            .saturating_add(env.stale_jobs)
+            .saturating_add(env.foreign_busy);
+        let closed = self.paused
+            || self.gate_runs_alone(cfg)
+            || jobs >= MAX_RUNNING
+            || env.cpu_avg >= cfg.cpu_threshold
+            || ram_free_gb < 2.0 * cfg.ram_per_worker_gb;
+        Capacity {
+            cores_owner,
+            cores_usable,
+            cores_jobs,
+            cores_other,
+            cores_free,
+            ram_promised_gb,
+            ram_free_gb,
+            jobs,
+            free_cores: if closed { 0 } else { cores_free as u32 },
         }
-        let budget = worker_budget(cfg, env.cores);
-        let share = if env.user_mode {
-            let floor = cfg.workers_user_mode.max(1);
-            if cfg.workers_user_mode_idle {
-                floor.max(idle_cores(env).min(budget))
-            } else {
-                floor
-            }
-        } else if kind == Kind::Gate {
-            budget
-        } else {
-            let running = self
-                .running
-                .iter()
-                .filter(|r| shares_budget(r.req.kind))
-                .count() as u32
-                + env.foreign_busy;
-            // Includes the head itself.
-            let waiting = self
-                .queue
-                .iter()
-                .filter(|q| shares_budget(q.req.kind))
-                .count() as u32;
-            let fair = budget / (running + waiting).min(cfg.slots.max(1)).max(running + 1);
-            (fair * SPLIT_OVERSUB).min(budget)
-        };
-        if env.ram_free_gb <= 0.0 {
-            return share.max(1);
-        }
-        let ram_cap = ((env.ram_free_gb - cfg.ram_free_min_gb) / cfg.ram_per_worker_gb.max(0.1))
-            .floor()
-            .max(1.0) as u32;
-        share.min(ram_cap).max(1)
     }
 
-    /// Grants from the head of the queue while the rules allow; returns (ticket, workers) per grant.
+    fn gate_runs_alone(&self, cfg: &Config) -> bool {
+        cfg.gate_exclusive && self.running.iter().any(|r| r.req.kind == Kind::Gate)
+    }
+
+    /// The workers `q` would start with now, or why it cannot start.
+    fn fit(&self, cfg: &Config, env: &Env, q: &Queued) -> Result<u32, String> {
+        let free = self.capacity(cfg, env);
+        if self.gate_runs_alone(cfg) {
+            return Err("Waits for the gate to finish.".into());
+        }
+        if env.foreign_busy >= crate::mirror::FOREIGN_EXCL_WEIGHT {
+            return Err("An old script holds the whole PC.".into());
+        }
+        let kind = q.req.kind;
+        let cap = worker_cap(cfg, &q.req);
+        let per_worker = cfg.ram_per_worker_gb.max(0.1);
+        let ram_workers = if flat_ram(kind) {
+            cap
+        } else {
+            (free.ram_free_gb / per_worker).max(0.0) as u32
+        };
+        if cfg.gate_exclusive && kind == Kind::Gate {
+            // The gate ignores load: it only waits for the PC to drain.
+            let busy = self.running.len() as u32 + env.foreign_busy;
+            if busy > 0 {
+                return Err(format!("Waits for the whole PC: {busy} job(s) still run."));
+            }
+            return Ok(cap.min(ram_workers).max(1));
+        }
+        if free.jobs >= MAX_RUNNING {
+            return Err(format!(
+                "{} jobs run already; {MAX_RUNNING} is the most at once.",
+                free.jobs
+            ));
+        }
+        let min = cap.min(2);
+        let ram_need = if flat_ram(kind) {
+            cfg.ram_flat_gb
+        } else {
+            min as f32 * per_worker
+        };
+        let ram_fits = free.ram_free_gb >= ram_need;
+        let cpu_ok = env.cpu_avg < cfg.cpu_threshold;
+        if ram_fits && cpu_ok && free.cores_free >= min as f32 {
+            return Ok(cap.min(free.cores_free as u32).min(ram_workers).max(1));
+        }
+        // Starvation: other programs cannot hold the queue for ever. With jobs running, their own reservations and
+        // the RAM rule still count, and one such grant is made per `STARVATION_SECS`.
+        let starving = env.now - q.enqueued_at >= STARVATION_SECS
+            && (self.running.is_empty()
+                || (ram_fits
+                    && free.cores_jobs + min as f32 <= free.cores_usable as f32
+                    && self
+                        .running
+                        .iter()
+                        .all(|r| env.now - r.granted_at >= STARVATION_SECS)));
+        if starving {
+            return Ok(min);
+        }
+        Err(if !ram_fits {
+            format!(
+                "Needs {ram_need:.1} GB of RAM above the {:.1} GB reserve; {:.1} GB is free for it.",
+                cfg.ram_free_min_gb,
+                free.ram_free_gb.max(0.0)
+            )
+        } else if !cpu_ok {
+            format!(
+                "CPU is at {:.0} %; new jobs wait from {:.0} %.",
+                env.cpu_avg, cfg.cpu_threshold
+            )
+        } else {
+            format!("Needs {min} free cores; {:.1} are free.", free.cores_free)
+        })
+    }
+
+    /// Grants from the head of the queue while the next job fits; returns (ticket, workers) per grant and leaves
+    /// every job still queued with the reason it waits.
     pub fn admit(&mut self, cfg: &Config, env: &Env) -> Vec<(Ticket, u32)> {
         let mut grants = Vec::new();
         self.gate_asking = None;
-        if self.paused {
-            return grants;
-        }
+        let mut blocked = None;
         // Held gates (outside the night window, or snoozed with Later) neither sit at the head nor block others.
-        // A request whose lane is full is skipped, so a type check never waits behind jest (or the other way round).
-        let mut skipped: HashSet<Ticket> = HashSet::new();
-        while let Some(i) = self
-            .queue
-            .iter()
-            .position(|q| !self.gate_held(q, env) && !skipped.contains(&q.ticket))
+        while let Some(i) = (!self.paused)
+            .then(|| self.queue.iter().position(|q| !self.gate_held(q, env)))
+            .flatten()
         {
             let head = &self.queue[i];
-            let kind = head.req.kind;
-            if cfg.gate_exclusive && self.running.iter().any(|r| r.req.kind == Kind::Gate) {
+            let workers = match self.fit(cfg, env, head) {
+                Ok(workers) => workers,
+                Err(why) => {
+                    blocked = Some((head.ticket, why));
+                    break;
+                }
+            };
+            if self.must_ask(head, env) {
+                self.gate_asking = Some(head.ticket);
                 break;
             }
-            let workers = if cfg.gate_exclusive && head.req.kind == Kind::Gate {
-                // The gate ignores load: it only waits for the PC to drain.
-                if !self.running.is_empty() || env.foreign_busy > 0 {
-                    break;
-                }
-                if self.must_ask(head, env) {
-                    self.gate_asking = Some(head.ticket);
-                    break;
-                }
-                self.workers_for(cfg, env, kind)
-            } else {
-                let tsc = head.req.kind == Kind::Tsc;
-                let tsc_running = self
-                    .running
-                    .iter()
-                    .filter(|r| r.req.kind == Kind::Tsc)
-                    .count() as u32;
-                let (limit, used) = if tsc {
-                    (
-                        if env.user_mode {
-                            1
-                        } else {
-                            cfg.tsc_slots.max(1)
-                        },
-                        tsc_running,
-                    )
-                } else {
-                    (
-                        if env.user_mode { 1 } else { cfg.slots.max(1) },
-                        self.running.len() as u32 - tsc_running + env.foreign_busy,
-                    )
-                };
-                let mut boost = false;
-                if used >= limit {
-                    if tsc || !self.can_boost(cfg, env, head, used, limit) {
-                        skipped.insert(head.ticket);
-                        continue;
-                    }
-                    boost = true;
-                }
-                let starving =
-                    self.running.is_empty() && env.now - head.enqueued_at >= STARVATION_SECS;
-                if !starving {
-                    let load_ok =
-                        env.cpu_avg < cfg.cpu_threshold && env.ram_free_gb >= cfg.ram_free_min_gb;
-                    let spaced = self
-                        .last_load_grant
-                        .is_none_or(|t| env.now - t >= GRANT_SPACING_SECS);
-                    if !(load_ok && spaced) {
-                        break;
-                    }
-                }
-                if self.must_ask(head, env) {
-                    self.gate_asking = Some(head.ticket);
-                    break;
-                }
-                self.last_load_grant = Some(env.now);
-                if boost {
-                    self.last_boost_grant = Some(env.now);
-                }
-                self.workers_for(cfg, env, kind)
-            };
             let q = self.queue.remove(i);
             grants.push((q.ticket, workers));
             self.running.push(Running {
@@ -398,31 +481,43 @@ impl Scheduler {
                 below_normal: false,
                 stalled: false,
                 cpu_mask: 0,
+                used_cores: None,
+                ram_gb: 0.0,
             });
         }
+        self.explain(cfg, env, blocked);
         grants
     }
 
-    /// Idle boost: may `head` start beyond the `limit` slots (at most twice) because the PC is clearly under-used?
-    /// The extra job counts in `running`, so `workers_for` already shrinks every later grant's share.
-    fn can_boost(&self, cfg: &Config, env: &Env, head: &Queued, used: u32, limit: u32) -> bool {
-        // A `--rdb` job waits for one of the real-DB lanes inside its slot (rdb-lock.sh): an extra one would only sit
-        // in the lock and hold a slot, so only other jobs use the boost.
-        let rdb = head.req.command.contains(" --rdb");
-        cfg.idle_boost
-            && !env.user_mode
-            && !rdb
-            && used < limit * 2
-            && env.cpu_avg < cfg.cpu_threshold * 0.5
-            && env.ram_free_gb >= cfg.ram_free_min_gb + BOOST_RAM_MARGIN_GB
-            && !self.running.iter().any(|r| r.req.kind == Kind::Gate)
-            && !self
-                .queue
-                .iter()
-                .any(|q| q.req.kind == Kind::Gate && !self.gate_held(q, env))
-            && self
-                .last_boost_grant
-                .is_none_or(|t| env.now - t >= BOOST_SPACING_SECS)
+    /// Writes the wait reason of every queued job; `blocked` is the head that does not fit and why.
+    fn explain(&mut self, cfg: &Config, env: &Env, blocked: Option<(Ticket, String)>) {
+        let mut ahead = 0;
+        let whys: Vec<String> = self
+            .queue
+            .iter()
+            .map(|q| {
+                let held = self.gate_held(q, env);
+                let why = if self.paused {
+                    "The queue is paused.".to_string()
+                } else if held && env.gates_held {
+                    format!("Waits for the night window ({}).", cfg.night_start)
+                } else if held {
+                    "Held by Later.".to_string()
+                } else if self.gate_asking == Some(q.ticket) {
+                    "Waits for Allow: you are using the PC.".to_string()
+                } else {
+                    match &blocked {
+                        Some((t, why)) if *t == q.ticket => why.clone(),
+                        _ => format!("Waits behind {ahead} job(s) ahead in the queue."),
+                    }
+                };
+                ahead += u32::from(!held);
+                why
+            })
+            .collect();
+        for (q, why) in self.queue.iter_mut().zip(whys) {
+            q.why = why;
+        }
     }
 
     fn gate_held(&self, q: &Queued, env: &Env) -> bool {
@@ -436,12 +531,6 @@ impl Scheduler {
 
     fn must_ask(&self, q: &Queued, env: &Env) -> bool {
         q.req.kind == Kind::Gate && env.gate_ask && !self.gate_allowed.contains(&q.ticket)
-    }
-
-    /// Tests that need several grants at once: the next load-based grant needs no spacing.
-    #[cfg(test)]
-    pub fn forget_grant_time(&mut self) {
-        self.last_load_grant = None;
     }
 
     /// Gate ask "Allow": the queued gate may start.
@@ -602,46 +691,26 @@ impl Scheduler {
         self.insert(q, gate_first);
         true
     }
-
-    /// Expected wait: remaining work of running jobs plus queued jobs ahead, divided by the slot limit.
-    pub fn eta_secs(
-        &self,
-        t: Ticket,
-        now: Secs,
-        limit: u32,
-        expected: &dyn Fn(&str) -> Secs,
-    ) -> Option<Secs> {
-        let i = self.index(t)?;
-        let running: Secs = self
-            .running
-            .iter()
-            .map(|r| (expected(&r.req.command) - (now - r.granted_at)).max(0.0))
-            .sum();
-        let ahead: Secs = self.queue[..i]
-            .iter()
-            .map(|q| expected(&q.req.command))
-            .sum();
-        Some((running + ahead) / limit.max(1) as Secs)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// 32 threads, 2 kept for the owner, at most 8 workers.
     fn cfg() -> Config {
         Config {
-            worker_budget: 30,
+            cpu_threshold: 95.0,
+            ram_free_min_gb: 3.0,
             ..Config::default()
         }
     }
 
-    fn env(user_mode: bool, cpu_avg: f32, ram_free_gb: f32) -> Env {
+    fn env(now: Secs, cpu_avg: f32, ram_free_gb: f32) -> Env {
         Env {
-            now: 1000.0,
+            now,
             cpu_avg,
             ram_free_gb,
-            user_mode,
             cores: 32,
             ..Env::default()
         }
@@ -659,198 +728,223 @@ mod tests {
             win_pid: None,
             requeue_ok: false,
             requeue_of: None,
+            suites: None,
+            max_workers: None,
+            label: None,
+            rdb: false,
         }
     }
 
-    /// Workers of the first grant after queueing `kinds`.
-    fn first_grant(cfg: &Config, env: &Env, kinds: &[Kind]) -> u32 {
+    fn queued(kinds: &[Kind]) -> Scheduler {
         let mut s = Scheduler::new();
         for &k in kinds {
-            s.enqueue(req(k), 0.0, true);
-        }
-        s.admit(cfg, env)[0].1
-    }
-
-    #[test]
-    fn user_mode_on_an_idle_pc_gets_the_idle_cores_but_not_core_0() {
-        // 32 cores at 10% load: 28 idle, one kept for core 0.
-        assert_eq!(
-            first_grant(&cfg(), &env(true, 10.0, 100.0), &[Kind::Jest]),
-            27
-        );
-    }
-
-    #[test]
-    fn user_mode_on_a_busy_pc_keeps_the_floor() {
-        assert_eq!(
-            first_grant(&cfg(), &env(true, 100.0, 100.0), &[Kind::Jest]),
-            1
-        );
-        let c = Config {
-            workers_user_mode: 3,
-            ..cfg()
-        };
-        assert_eq!(first_grant(&c, &env(true, 100.0, 100.0), &[Kind::Jest]), 3);
-    }
-
-    #[test]
-    fn user_mode_idle_grant_can_be_switched_off() {
-        let c = Config {
-            workers_user_mode_idle: false,
-            ..cfg()
-        };
-        assert_eq!(first_grant(&c, &env(true, 0.0, 100.0), &[Kind::Jest]), 1);
-    }
-
-    #[test]
-    fn user_mode_grant_stays_inside_the_budget() {
-        let c = Config {
-            worker_budget: 4,
-            ..cfg()
-        };
-        assert_eq!(first_grant(&c, &env(true, 0.0, 100.0), &[Kind::Jest]), 4);
-    }
-
-    #[test]
-    fn free_ram_still_caps_user_mode_and_normal_grants() {
-        // (10 - 4 GB needed) / 0.75 GB per worker = 8.
-        assert_eq!(first_grant(&cfg(), &env(true, 0.0, 10.0), &[Kind::Jest]), 8);
-        assert_eq!(
-            first_grant(&cfg(), &env(false, 0.0, 10.0), &[Kind::Jest]),
-            8
-        );
-    }
-
-    #[test]
-    fn a_job_beside_others_gets_more_than_its_fair_share_up_to_the_budget() {
-        let c = Config { slots: 3, ..cfg() };
-        let e = env(false, 0.0, 100.0);
-        // Three jobs: fair share 10, granted twice that.
-        assert_eq!(first_grant(&c, &e, &[Kind::Jest; 3]), 20);
-        // Two jobs on two slots: twice the fair 15 is the whole budget, not more.
-        assert_eq!(first_grant(&cfg(), &e, &[Kind::Jest; 2]), 30);
-        assert_eq!(first_grant(&cfg(), &e, &[Kind::Jest]), 30);
-        // The RAM cap still holds for the split grant.
-        assert_eq!(first_grant(&c, &env(false, 0.0, 10.0), &[Kind::Jest; 3]), 8);
-    }
-
-    #[test]
-    fn type_checks_stay_at_one_worker() {
-        assert_eq!(first_grant(&cfg(), &env(true, 0.0, 100.0), &[Kind::Tsc]), 1);
-        assert_eq!(
-            first_grant(&cfg(), &env(false, 0.0, 100.0), &[Kind::Tsc]),
-            1
-        );
-    }
-
-    #[test]
-    fn the_gate_gets_the_budget() {
-        assert_eq!(
-            first_grant(&cfg(), &env(false, 0.0, 100.0), &[Kind::Gate]),
-            30
-        );
-    }
-
-    /// A scheduler with `cfg.slots` jobs running, granted 10 s apart on an idle PC (so the boost is not used).
-    fn full(cfg: &Config) -> Scheduler {
-        let mut s = Scheduler::new();
-        for i in 0..cfg.slots {
-            s.enqueue(req(Kind::Jest), 0.0, true);
-            let e = Env {
-                now: 100.0 + 10.0 * i as Secs,
-                ..env(false, 0.0, 100.0)
-            };
-            assert_eq!(s.admit(cfg, &e).len(), 1);
+            s.enqueue(req(k), 1000.0, true);
         }
         s
     }
 
-    fn boost_at(s: &mut Scheduler, now: Secs, cpu: f32, ram: f32, r: Request) -> usize {
-        s.enqueue(r, now, true);
-        let e = Env {
-            now,
-            ..env(false, cpu, ram)
-        };
-        s.admit(&cfg(), &e).len()
-    }
-
-    fn rdb_req() -> Request {
-        Request {
-            command: "jt.sh --rdb real-db/a.test.ts".into(),
-            ..req(Kind::Jest)
-        }
+    fn workers(s: &mut Scheduler, cfg: &Config, env: &Env) -> Vec<u32> {
+        s.admit(cfg, env).iter().map(|g| g.1).collect()
     }
 
     #[test]
-    fn idle_boost_admits_beyond_the_slots_on_a_quiet_pc() {
-        let mut s = full(&cfg());
-        // 85 threshold: 40% is under half of it, and RAM is well above 4 + 4 GB.
-        assert_eq!(boost_at(&mut s, 200.0, 40.0, 100.0, req(Kind::Jest)), 1);
-        assert_eq!(s.running.len(), 3);
-        // The extra job counts in the split: budget 30 / 3 jobs = 10, times SPLIT_OVERSUB; the first two keep theirs.
-        assert_eq!(s.running[2].workers, 20);
-        assert_eq!(s.running[0].workers, 30);
-    }
-
-    #[test]
-    fn idle_boost_refuses_when_the_pc_is_busy_or_short_of_ram() {
-        let mut s = full(&cfg());
-        assert_eq!(boost_at(&mut s, 200.0, 43.0, 100.0, req(Kind::Jest)), 0);
-        assert_eq!(boost_at(&mut s, 210.0, 40.0, 7.0, req(Kind::Jest)), 0);
-        assert_eq!(s.running.len(), 2);
-    }
-
-    #[test]
-    fn idle_boost_skips_rdb_jobs_but_not_the_ones_behind_them() {
-        let mut s = full(&cfg());
-        assert_eq!(boost_at(&mut s, 200.0, 0.0, 100.0, rdb_req()), 0);
-        assert_eq!(boost_at(&mut s, 201.0, 0.0, 100.0, req(Kind::Jest)), 1);
-        assert_eq!(s.queue.len(), 1);
-        assert!(s.queue[0].req.command.contains("--rdb"));
-    }
-
-    #[test]
-    fn idle_boost_waits_for_a_gate_user_mode_pause_and_the_switch() {
-        let mut s = full(&cfg());
-        s.enqueue(req(Kind::Gate), 0.0, true);
-        assert_eq!(boost_at(&mut s, 200.0, 0.0, 100.0, req(Kind::Jest)), 0);
-        s.cancel(
-            s.queue
-                .iter()
-                .find(|q| q.req.kind == Kind::Gate)
-                .unwrap()
-                .ticket,
-            "t",
-            200.0,
+    fn jobs_start_while_their_cores_fit_and_the_last_gets_what_is_left() {
+        let mut s = queued(&[Kind::Jest; 5]);
+        // 30 usable: 8 + 8 + 8, then 6, then nothing.
+        assert_eq!(
+            workers(&mut s, &cfg(), &env(1000.0, 0.0, 100.0)),
+            [8, 8, 8, 6]
         );
-        let user = Env {
-            now: 200.0,
-            ..env(true, 0.0, 100.0)
-        };
-        assert!(s.admit(&cfg(), &user).is_empty());
-        let off = Config {
-            idle_boost: false,
+        assert_eq!(s.queue[0].why, "Needs 2 free cores; 0.0 are free.");
+    }
+
+    #[test]
+    fn after_20_seconds_a_job_reserves_what_it_is_measured_to_use() {
+        let mut s = queued(&[Kind::Jest; 4]);
+        s.admit(&cfg(), &env(1000.0, 0.0, 100.0));
+        s.enqueue(req(Kind::Jest), 1001.0, true);
+        for (r, used) in s.running.iter_mut().zip([1.0, 0.0, 12.0, 1.0]) {
+            r.used_cores = Some(used);
+        }
+        // Young: 8 + 8 + 12 (it uses more than granted) + 6. 14 measured of 16 busy: 2 belong to other programs.
+        let young = s.capacity(&cfg(), &env(1019.0, 50.0, 100.0));
+        assert_eq!((young.cores_jobs, young.cores_other), (34.0, 2.0));
+        assert!(s.admit(&cfg(), &env(1019.0, 50.0, 100.0)).is_empty());
+        // Floor 0.5 for the idle one: 1 + 0.5 + 12 + 1.
+        let old = s.capacity(&cfg(), &env(1020.0, 50.0, 100.0));
+        assert_eq!((old.cores_jobs, old.cores_free), (14.5, 13.5));
+        assert_eq!(workers(&mut s, &cfg(), &env(1020.0, 50.0, 100.0)), [8]);
+    }
+
+    #[test]
+    fn other_programs_and_the_cpu_limit_hold_new_jobs() {
+        let mut s = queued(&[Kind::Jest]);
+        // 29 of 32 cores busy elsewhere: 1 free, 2 needed.
+        assert!(s.admit(&cfg(), &env(1000.0, 90.625, 100.0)).is_empty());
+        assert_eq!(s.queue[0].why, "Needs 2 free cores; 1.0 are free.");
+        let c = Config {
+            cpu_threshold: 50.0,
             ..cfg()
         };
-        let e = Env {
-            now: 200.0,
-            ..env(false, 0.0, 100.0)
+        assert!(s.admit(&c, &env(1000.0, 60.0, 100.0)).is_empty());
+        assert_eq!(s.queue[0].why, "CPU is at 60 %; new jobs wait from 50 %.");
+        assert_eq!(s.capacity(&c, &env(1000.0, 60.0, 100.0)).free_cores, 0);
+    }
+
+    #[test]
+    fn two_grants_never_count_the_same_free_ram() {
+        let mut s = queued(&[Kind::Jest; 3]);
+        // 10.5 GB: 7.5 above the reserve. 8 workers take 6, the next gets 2 workers from the 1.5 left.
+        assert_eq!(workers(&mut s, &cfg(), &env(1000.0, 0.0, 10.5)), [8, 2]);
+        assert!(s.queue[0].why.contains("RAM"), "{}", s.queue[0].why);
+        // What a job uses already is gone from the free RAM, so it is no longer promised.
+        s.running[0].ram_gb = 6.0;
+        let promised =
+            |s: &Scheduler, now| s.capacity(&cfg(), &env(now, 0.0, 10.5)).ram_promised_gb;
+        assert_eq!(promised(&s, 1001.0), 1.5);
+        // After 60 s nothing is promised.
+        assert_eq!(promised(&s, 1060.0), 0.0);
+    }
+
+    #[test]
+    fn type_checks_and_builds_reserve_a_flat_amount_of_ram() {
+        let mut s = queued(&[Kind::Tsc, Kind::Build, Kind::Tsc]);
+        // 9 GB: 6 above the reserve, 3 each.
+        assert_eq!(workers(&mut s, &cfg(), &env(1000.0, 0.0, 9.0)), [1, 8]);
+        assert_eq!(s.queue.len(), 1);
+    }
+
+    #[test]
+    fn workers_follow_the_suites_the_client_cap_and_the_setting() {
+        let first = |c: &Config, r: Request| {
+            let mut s = Scheduler::new();
+            s.enqueue(r, 1000.0, true);
+            workers(&mut s, c, &env(1000.0, 0.0, 100.0))[0]
         };
-        assert!(s.admit(&off, &e).is_empty());
-        s.paused = true;
-        assert!(s.admit(&cfg(), &e).is_empty());
-        s.paused = false;
+        let with = |suites, max_workers| Request {
+            suites,
+            max_workers,
+            ..req(Kind::Jest)
+        };
+        assert_eq!(first(&cfg(), with(None, None)), 8);
+        assert_eq!(first(&cfg(), with(Some(3), None)), 3);
+        assert_eq!(first(&cfg(), with(Some(20), Some(5))), 5);
+        let high = Config {
+            max_workers_per_job: 16,
+            ..cfg()
+        };
+        assert_eq!(first(&high, with(None, None)), 8, "an old jt.sh runs 8");
+        assert_eq!(first(&high, with(None, Some(12))), 12);
+        let low = Config {
+            max_workers_per_job: 4,
+            ..cfg()
+        };
+        assert_eq!(first(&low, with(None, Some(12))), 4);
+    }
+
+    #[test]
+    fn user_mode_keeps_4_cores_free_and_still_runs_several_jobs() {
+        let mut s = queued(&[Kind::Jest; 5]);
+        let user = Env {
+            user_mode: true,
+            ..env(1000.0, 0.0, 100.0)
+        };
+        assert_eq!(workers(&mut s, &cfg(), &user), [8, 8, 8, 4]);
+        assert_eq!(owner_cores(&cfg(), true, 4), 2, "a small PC keeps 2 usable");
+    }
+
+    #[test]
+    fn never_more_than_12_jobs() {
+        let mut s = queued(&[Kind::Tsc; 14]);
+        assert_eq!(s.admit(&cfg(), &env(1000.0, 0.0, 100.0)).len(), 12);
+        assert_eq!(
+            s.queue[0].why,
+            "12 jobs run already; 12 is the most at once."
+        );
+        let mut s = queued(&[Kind::Tsc]);
+        let old_gate = Env {
+            foreign_busy: crate::mirror::FOREIGN_EXCL_WEIGHT,
+            ..env(1000.0, 0.0, 100.0)
+        };
+        assert!(s.admit(&cfg(), &old_gate).is_empty());
+        assert_eq!(s.queue[0].why, "An old script holds the whole PC.");
+        let mut s = queued(&[Kind::Tsc; 3]);
+        let e = Env {
+            stale_jobs: 1,
+            foreign_busy: 10,
+            ..env(1000.0, 0.0, 100.0)
+        };
         assert_eq!(s.admit(&cfg(), &e).len(), 1);
     }
 
     #[test]
-    fn idle_boost_is_spaced_and_capped_at_twice_the_slots() {
-        let mut s = full(&cfg());
-        assert_eq!(boost_at(&mut s, 200.0, 0.0, 100.0, req(Kind::Jest)), 1);
-        assert_eq!(boost_at(&mut s, 215.0, 0.0, 100.0, req(Kind::Jest)), 0);
-        assert_eq!(boost_at(&mut s, 220.0, 0.0, 100.0, req(Kind::Jest)), 1);
-        // 2 slots + 2 extra = the cap.
-        assert_eq!(boost_at(&mut s, 300.0, 0.0, 100.0, req(Kind::Jest)), 0);
-        assert_eq!(s.running.len(), 4);
+    fn a_starving_head_ignores_other_programs() {
+        // Nothing runs: granted whatever the load, with the fewest workers.
+        let mut s = queued(&[Kind::Jest]);
+        assert!(s.admit(&cfg(), &env(1119.0, 100.0, 100.0)).is_empty());
+        assert_eq!(workers(&mut s, &cfg(), &env(1120.0, 100.0, 1.0)), [2]);
+        // Beside a job that has run for a while: one per 120 s, and only when the RAM allows.
+        s.enqueue(req(Kind::Jest), 1120.0, true);
+        s.enqueue(req(Kind::Jest), 1120.0, true);
+        assert!(s.admit(&cfg(), &env(1239.0, 100.0, 100.0)).is_empty());
+        assert!(s.admit(&cfg(), &env(1240.0, 100.0, 3.0)).is_empty());
+        assert_eq!(workers(&mut s, &cfg(), &env(1240.0, 100.0, 100.0)), [2]);
+        // The jobs' own reservations still count.
+        for r in &mut s.running {
+            r.used_cores = Some(15.0);
+        }
+        assert!(s.admit(&cfg(), &env(1400.0, 100.0, 100.0)).is_empty());
+    }
+
+    #[test]
+    fn an_exclusive_gate_drains_the_pc_and_runs_alone() {
+        let mut s = queued(&[Kind::Jest]);
+        s.admit(&cfg(), &env(1000.0, 0.0, 100.0));
+        s.enqueue(req(Kind::Jest), 1000.0, true);
+        s.enqueue(req(Kind::Gate), 1000.0, true);
+        assert!(s.admit(&cfg(), &env(1001.0, 0.0, 100.0)).is_empty());
+        assert_eq!(
+            s.queue[0].why,
+            "Waits for the whole PC: 1 job(s) still run."
+        );
+        assert_eq!(s.queue[1].why, "Waits behind 1 job(s) ahead in the queue.");
+        let first = s.running[0].ticket;
+        s.release(first, None, 1002.0);
+        // The gate ignores the load.
+        assert_eq!(workers(&mut s, &cfg(), &env(1002.0, 100.0, 100.0)), [8]);
+        assert!(s.admit(&cfg(), &env(2000.0, 0.0, 100.0)).is_empty());
+        assert_eq!(s.queue[0].why, "Waits for the gate to finish.");
+        assert_eq!(s.capacity(&cfg(), &env(2000.0, 0.0, 100.0)).free_cores, 0);
+    }
+
+    #[test]
+    fn held_gates_let_others_pass_and_say_why() {
+        let mut s = queued(&[Kind::Gate, Kind::Jest]);
+        let night = Env {
+            gates_held: true,
+            ..env(1000.0, 0.0, 100.0)
+        };
+        assert_eq!(s.admit(&cfg(), &night).len(), 1);
+        assert_eq!(s.queue[0].why, "Waits for the night window (22:00).");
+        let gate = s.queue[0].ticket;
+        s.snooze_gate(gate, 1000.0);
+        s.admit(&cfg(), &env(1001.0, 0.0, 100.0));
+        assert_eq!(s.queue[0].why, "Held by Later.");
+        let first = s.running[0].ticket;
+        s.release(first, None, 1002.0);
+        s.gate_snooze.clear();
+        s.paused = true;
+        let ask = Env {
+            gate_ask: true,
+            ..env(1003.0, 0.0, 100.0)
+        };
+        assert!(s.admit(&cfg(), &ask).is_empty());
+        assert_eq!(s.queue[0].why, "The queue is paused.");
+        assert_eq!(s.capacity(&cfg(), &ask).free_cores, 0);
+        s.paused = false;
+        assert!(s.admit(&cfg(), &ask).is_empty());
+        assert_eq!(s.queue[0].why, "Waits for Allow: you are using the PC.");
+        s.allow_gate(gate);
+        assert_eq!(s.admit(&cfg(), &ask).len(), 1);
     }
 }

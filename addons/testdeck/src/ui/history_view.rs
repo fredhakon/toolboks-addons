@@ -178,7 +178,7 @@ fn failing_cell(ui: &mut egui::Ui, r: &JobRow) {
 
 fn averages(ui: &mut egui::Ui, commands: &[CommandStat], suites: &[SuiteStat]) {
     ui.label(RichText::new("Per command").heading());
-    ui.weak("Jobs that ran to the end. The queue ETA uses these averages.");
+    ui.weak("Jobs that ran to the end. The progress of a running job is estimated from averages of past runs.");
     ui.add_space(4.0);
     if commands.is_empty() {
         ui.weak("No history yet.");

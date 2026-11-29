@@ -1,10 +1,10 @@
-//! The slot timeline: one lane per slot, the last 30 minutes as muted blocks, running jobs as coloured blocks with a
-//! progress fill, a "now" line, and the queued jobs as dashed blocks where their ETA puts them.
-use super::{job_bar, theme, QueueRow, RunRow, Snapshot};
+//! The job timeline: the last 30 minutes as muted blocks, running jobs as coloured blocks with a progress fill and a
+//! "now" line, packed into as few rows as fit.
+use super::{job_bar, theme, RunRow, Snapshot};
 use crate::history::{kind_str, JobRow};
 use crate::progress::JobProgress;
 use crate::scheduler::Ticket;
-use egui::{Align2, Color32, FontFamily, FontId, Id, Rect, Sense, Shape, Stroke, Ui};
+use egui::{Align2, Color32, FontFamily, FontId, Id, Rect, Sense, Stroke, Ui};
 use std::collections::HashMap;
 use theme::{FAILED_BLOCK, INK, PANEL, TEXT, TEXT2, TEXT3, TRACK};
 
@@ -13,13 +13,9 @@ const FUTURE: f64 = 15.0 * 60.0;
 const LABEL_W: f32 = 64.0;
 const LANE_H: f32 = 34.0;
 const MAX_LANES: usize = 8;
-/// Used for a planned block when history has no average for the command.
-const GUESS_SECS: f64 = 120.0;
-
 enum Block<'a> {
     Done(&'a JobRow),
     Running(&'a RunRow),
-    Planned(&'a QueueRow),
 }
 
 struct Item<'a> {
@@ -36,18 +32,18 @@ pub(crate) fn show(
     history: &[JobRow],
 ) {
     let items = items(snap, history);
-    let lanes = lane_assignment(&items, (snap.config.slots as usize).clamp(1, MAX_LANES));
-    let lane_count = (snap.config.slots as usize)
-        .max(lanes.iter().copied().max().map_or(0, |m| m + 1))
+    let lanes = lane_assignment(&items, snap.running.len().clamp(1, MAX_LANES));
+    let lane_count = lanes
+        .iter()
+        .copied()
+        .max()
+        .map_or(1, |m| m + 1)
+        .max(snap.running.len())
         .clamp(1, MAX_LANES);
 
     ui.horizontal(|ui| {
-        theme::title(ui, "Slots");
-        ui.label(
-            egui::RichText::new("last 30 min, then the plan")
-                .size(12.0)
-                .color(TEXT3),
-        );
+        theme::title(ui, "Jobs");
+        ui.label(egui::RichText::new("last 30 min").size(12.0).color(TEXT3));
     });
     ui.add_space(-6.0);
     let width = ui.available_width();
@@ -92,7 +88,7 @@ pub(crate) fn show(
         p.text(
             egui::pos2(rect.left(), r.center().y),
             Align2::LEFT_CENTER,
-            format!("Slot {}", i + 1),
+            format!("Row {}", i + 1),
             FontId::new(12.0, FontFamily::Proportional),
             TEXT2,
         );
@@ -125,7 +121,7 @@ pub(crate) fn show(
                     super::fmt_dur(j.duration_secs),
                     result
                 );
-                ui.interact(b, Id::NULL.with(("slot-done", n)), Sense::hover())
+                ui.interact(b, Id::NULL.with(("job-done", n)), Sense::hover())
                     .on_hover_text(tip);
             }
             Block::Running(r) => {
@@ -144,27 +140,8 @@ pub(crate) fn show(
                     &format!("{} \u{B7} {}", r.requester, kind_str(r.kind)),
                     color,
                 );
-                ui.interact(b, Id::NULL.with(("slot-run", n)), Sense::hover())
+                ui.interact(b, Id::NULL.with(("job-run", n)), Sense::hover())
                     .on_hover_text(format!("{} \u{B7} {}", r.command, bar.detail));
-            }
-            Block::Planned(q) => {
-                for s in Shape::dashed_line(
-                    &closed(b),
-                    Stroke::new(1.0_f32, Color32::from_rgb(0x4A, 0x4C, 0x52)),
-                    3.0,
-                    3.0,
-                ) {
-                    p.add(s);
-                }
-                p.with_clip_rect(b.shrink2(egui::vec2(2.0, 0.0))).text(
-                    egui::pos2(b.left() + 6.0, b.center().y),
-                    Align2::LEFT_CENTER,
-                    &q.requester,
-                    FontId::new(12.0, FontFamily::Proportional),
-                    TEXT3,
-                );
-                ui.interact(b, Id::NULL.with(("slot-plan", n)), Sense::hover())
-                    .on_hover_text(format!("{} \u{B7} planned from the ETA", q.command));
             }
         }
     }
@@ -193,17 +170,7 @@ fn label(p: &egui::Painter, b: Rect, fill: Rect, text: &str, kind_color: Color32
         .text(pos, Align2::LEFT_CENTER, text, font, kind_color);
 }
 
-fn closed(r: Rect) -> [egui::Pos2; 5] {
-    [
-        r.left_top(),
-        r.right_top(),
-        r.right_bottom(),
-        r.left_bottom(),
-        r.left_top(),
-    ]
-}
-
-/// History of the last 30 minutes, the running jobs, and the queue placed by ETA.
+/// History of the last 30 minutes and the running jobs.
 fn items<'a>(snap: &'a Snapshot, history: &'a [JobRow]) -> Vec<Item<'a>> {
     let mut v: Vec<Item> = history
         .iter()
@@ -228,22 +195,10 @@ fn items<'a>(snap: &'a Snapshot, history: &'a [JobRow]) -> Vec<Item<'a>> {
             block: Block::Running(r),
         });
     }
-    for q in &snap.queue {
-        if let Some(eta) = q.eta {
-            let len = q.expected_secs.filter(|e| *e > 0.0).unwrap_or(GUESS_SECS);
-            if eta < FUTURE {
-                v.push(Item {
-                    start: eta,
-                    end: eta + len,
-                    block: Block::Planned(q),
-                });
-            }
-        }
-    }
     v
 }
 
-/// First-fit lane per item (items come in history, running, planned order; sorted by start inside the pass).
+/// First-fit lane per item (items come in history, running order; sorted by start inside the pass).
 fn lane_assignment(items: &[Item], min_lanes: usize) -> Vec<usize> {
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by(|a, b| items[*a].start.total_cmp(&items[*b].start));
@@ -251,17 +206,11 @@ fn lane_assignment(items: &[Item], min_lanes: usize) -> Vec<usize> {
     let mut out = vec![0; items.len()];
     for i in order {
         let it = &items[i];
-        let planned = matches!(it.block, Block::Planned(_));
         let lane = lane_end
             .iter()
             .position(|e| *e <= it.start + 0.5)
             .unwrap_or_else(|| {
-                if planned {
-                    // A plan never opens a lane beyond the slots: it queues behind the lane that frees first.
-                    (0..min_lanes)
-                        .min_by(|a, b| lane_end[*a].total_cmp(&lane_end[*b]))
-                        .unwrap_or(0)
-                } else if lane_end.len() < MAX_LANES {
+                if lane_end.len() < MAX_LANES {
                     lane_end.push(f64::NEG_INFINITY);
                     lane_end.len() - 1
                 } else {

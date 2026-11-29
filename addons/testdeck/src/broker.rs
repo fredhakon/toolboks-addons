@@ -105,6 +105,11 @@ struct AcquireBody {
     #[serde(default)]
     requeue_ok: bool,
     requeue_of: Option<Ticket>,
+    suites: Option<u32>,
+    max_workers: Option<u32>,
+    label: Option<String>,
+    #[serde(default)]
+    rdb: bool,
 }
 
 /// New request (`kind` ...) or re-poll (`ticket`). A new waiting request answers at once so the client can show
@@ -124,6 +129,10 @@ async fn acquire(State(s): State<Shared>, Json(b): Json<AcquireBody>) -> Respons
                 win_pid: b.win_pid,
                 requeue_ok: b.requeue_ok,
                 requeue_of: b.requeue_of,
+                suites: b.suites,
+                max_workers: b.max_workers,
+                label: b.label,
+                rdb: b.rdb,
             };
             (s.acquire(req), true)
         }
@@ -142,14 +151,14 @@ async fn acquire(State(s): State<Shared>, Json(b): Json<AcquireBody>) -> Respons
         tokio::pin!(notified);
         notified.as_mut().enable();
         let reply = match s.poll(ticket) {
-            (Poll::Granted { workers }, _) => {
+            Poll::Granted { workers } => {
                 json!({"status": "granted", "ticket": ticket, "workers": workers})
             }
-            (Poll::Cancelled { reason }, _) => {
+            Poll::Cancelled { reason } => {
                 json!({"status": "cancelled", "ticket": ticket, "reason": reason})
             }
-            (Poll::Unknown, _) => return ok(false),
-            (Poll::Waiting { position }, eta) => {
+            Poll::Unknown => return ok(false),
+            Poll::Waiting { position, why } => {
                 let moved = first_position.is_some_and(|p| p != position);
                 if !(fresh || moved || tokio::time::Instant::now() >= deadline) {
                     first_position.get_or_insert(position);
@@ -159,8 +168,7 @@ async fn acquire(State(s): State<Shared>, Json(b): Json<AcquireBody>) -> Respons
                     }
                     continue;
                 }
-                let eta = eta.unwrap_or(0.0).round() as u64;
-                json!({"status": "waiting", "ticket": ticket, "position": position, "eta_secs": eta})
+                json!({"status": "waiting", "ticket": ticket, "position": position, "why": why})
             }
         };
         return Json(reply).into_response();
@@ -356,7 +364,8 @@ pub fn resolve_glob(pattern: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::state::{AppState, Deps, Shared};
+    use crate::state::{AppState, Deps, FixedLoad, Shared};
+    use serde_json::Value;
     use std::io::{Read, Write};
 
     /// A JSON POST; returns the whole response.
@@ -384,6 +393,7 @@ mod tests {
             ..Config::default()
         };
         let shared = AppState::new(config, None, Deps::fake());
+        shared.lock().cores = 32;
         let (port, _stop) = bind(&shared, 0).await.unwrap();
         let s = shared.clone();
         tokio::task::spawn_blocking(move || {
@@ -402,13 +412,108 @@ mod tests {
             assert!(post_json(port, "/started", &body).contains("200 OK"));
             assert_eq!(log(&s).as_deref(), Some("C:/a/jest.log"), "kept");
             s.release(t, None);
-            s.lock().sched.forget_grant_time();
             post_json(
                 port,
                 "/acquire",
                 r#"{"kind":"jest","log_path":"C:/b/jest.log"}"#,
             );
             assert_eq!(log(&s).as_deref(), Some("C:/b/jest.log"));
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A broker on a fixed load, with its own mirror dir.
+    async fn admission(tag: &str, ram_free_gb: f32) -> (Shared, u16, impl Sized) {
+        let config = Config {
+            mirror_dir: std::env::temp_dir()
+                .join(format!("td-admit-{tag}-{}", std::process::id()))
+                .to_string_lossy()
+                .into_owned(),
+            ram_free_min_gb: 3.0,
+            ..Config::default()
+        };
+        let mut deps = Deps::fake();
+        deps.load = Box::new(FixedLoad {
+            cpu: 0.0,
+            ram_free_gb,
+        });
+        let shared = AppState::new(config, None, deps);
+        shared.lock().cores = 32;
+        let (port, stop) = bind(&shared, 0).await.unwrap();
+        (shared, port, stop)
+    }
+
+    /// Sends an acquire and returns the reply's JSON.
+    fn ask(port: u16, body: &str) -> Value {
+        let r = post_json(port, "/acquire", body);
+        // The body is the last line of the response.
+        serde_json::from_str(r.lines().last().unwrap()).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e3_jobs_start_while_their_cores_fit_not_by_slot_count() {
+        let (s, port, _stop) = admission("e3", 64.0).await;
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..3 {
+                let r = ask(port, r#"{"kind":"jest"}"#);
+                assert_eq!(r["status"], "granted", "{r}");
+            }
+            let st = s.status_json();
+            assert!(st.get("free_slots").is_none(), "{st}");
+            assert!(st["free_cores"].is_u64(), "{st}");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e4_a_second_grant_does_not_count_the_ram_the_first_was_promised() {
+        // 6 GB free, 3 GB reserve: room for exactly one type check of 3 GB.
+        let (s, port, _stop) = admission("e4", 6.0).await;
+        tokio::task::spawn_blocking(move || {
+            assert_eq!(ask(port, r#"{"kind":"tsc"}"#)["status"], "granted");
+            assert_eq!(ask(port, r#"{"kind":"tsc"}"#)["status"], "waiting");
+            let st = s.status_json();
+            let why = st["queue"][0]["why"].as_str().unwrap_or_default();
+            assert!(why.contains("RAM"), "{st}");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e5_every_queued_job_says_why_it_waits() {
+        let (s, port, _stop) = admission("e5", 64.0).await;
+        tokio::task::spawn_blocking(move || {
+            s.set_paused(true);
+            let r = ask(port, r#"{"kind":"jest"}"#);
+            ask(port, r#"{"kind":"tsc"}"#);
+            assert_eq!(r["why"], "The queue is paused.", "{r}");
+            let st = s.status_json();
+            for i in 0..2 {
+                assert_eq!(st["queue"][i]["why"], "The queue is paused.", "{st}");
+                assert!(st["queue"][i].get("eta_secs").is_none(), "{st}");
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e7_the_new_fields_are_optional_and_cap_the_workers() {
+        let (_s, port, _stop) = admission("e7", 64.0).await;
+        tokio::task::spawn_blocking(move || {
+            // An old client's body: the grant stays within what jt.sh runs.
+            let old = ask(port, r#"{"kind":"jest","command":"jest"}"#);
+            assert!((1..=8).contains(&old["workers"].as_u64().unwrap()), "{old}");
+            let one = ask(
+                port,
+                r#"{"kind":"jest","suites":1,"label":"meta/a.test.ts","rdb":true}"#,
+            );
+            assert_eq!(one["workers"], 1, "{one}");
+            let capped = ask(port, r#"{"kind":"jest","max_workers":3}"#);
+            assert_eq!(capped["workers"], 3, "{capped}");
         })
         .await
         .unwrap();

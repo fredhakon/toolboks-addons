@@ -9,9 +9,6 @@ use egui::{Align, Layout, RichText, Ui};
 use std::collections::HashMap;
 use theme::{AMBER, ORANGE, TEXT2, TEXT3};
 
-/// The most workers `jt.sh` passes to jest (`TEAM_JT_MAX_WORKERS`, default 8); the broker may grant more.
-const JEST_WORKER_CAP: u32 = 8;
-
 pub(crate) fn show(
     ui: &mut Ui,
     snap: &Snapshot,
@@ -88,8 +85,7 @@ fn card(
                     );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // jt.sh never starts jest with more than JEST_WORKER_CAP workers, whatever the broker granted.
-                let workers = r.workers.min(JEST_WORKER_CAP);
+                let workers = r.workers;
                 let w = format!("{workers} worker{}", if workers == 1 { "" } else { "s" });
                 let text = theme::mono(format!("{} \u{B7} {}", fmt_dur(r.elapsed), w)).color(TEXT2);
                 let label = ui.label(text);

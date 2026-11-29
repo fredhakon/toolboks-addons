@@ -1,5 +1,4 @@
-//! The queue: position, requester, kind, waited, when it should start, priority, reorder and cancel. A gate that is
-//! held says why instead of showing a start time.
+//! The queue: position, requester, kind, waited, why it waits, priority, reorder and cancel.
 use super::{fmt_dur, theme, Snapshot};
 use crate::history::kind_str;
 use crate::state::Shared;
@@ -28,7 +27,7 @@ pub(crate) fn show(ui: &mut Ui, snap: &Snapshot, shared: &Shared) {
                 "Requester",
                 "Kind",
                 "Waited",
-                "Starts",
+                "Why it waits",
                 "Priority",
                 "",
                 "",
@@ -38,30 +37,18 @@ pub(crate) fn show(ui: &mut Ui, snap: &Snapshot, shared: &Shared) {
             ui.end_row();
             for (i, q) in snap.queue.iter().enumerate() {
                 ui.label(theme::mono((i + 1).to_string()));
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.add(
-                        egui::Label::new(RichText::new(&q.requester))
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                    )
-                    .on_hover_text(&q.command);
-                    if let Some(h) = &q.held {
-                        ui.label(RichText::new(h).size(11.0).color(TEXT3));
-                    }
-                });
+                ui.add(
+                    egui::Label::new(RichText::new(&q.requester))
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                )
+                .on_hover_text(&q.command);
                 ui.label(
                     RichText::new(kind_str(q.kind))
                         .size(12.0)
                         .color(theme::kind_color(kind_str(q.kind))),
                 );
                 ui.label(theme::mono(fmt_dur(q.waited)));
-                ui.label(
-                    theme::mono(
-                        q.eta
-                            .map_or("-".to_string(), |e| format!("~{}", fmt_dur(e))),
-                    )
-                    .color(TEXT2),
-                );
+                ui.label(RichText::new(&q.why).size(12.0).color(TEXT2));
                 let mut p = q.priority;
                 if ui
                     .add(egui::DragValue::new(&mut p).range(-100..=100).speed(0.2))

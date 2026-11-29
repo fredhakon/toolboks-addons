@@ -16,7 +16,7 @@ pub(crate) const ORANGE: Color32 = tb::RED;
 pub(crate) const TRACK: Color32 = tb::BORDER;
 /// Dark ink for text drawn on a filled kind colour.
 pub(crate) const INK: Color32 = tb::WINDOW_BG;
-/// A finished job that failed, as a muted block on the slot timeline.
+/// A finished job that failed, as a muted block on the job timeline.
 pub(crate) const FAILED_BLOCK: Color32 = Color32::from_rgb(0x4a, 0x22, 0x20);
 
 pub(crate) fn kind_color(kind: &str) -> Color32 {

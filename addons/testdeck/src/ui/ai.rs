@@ -10,7 +10,7 @@ use std::time::Duration;
 const SNIPPET: &str = include_str!("../../docs/AGENTS-SNIPPET.md");
 
 const HOW: &str = "Agents never talk to Testdeck directly. They run tests and builds through the bash scripts in \
-~/.claude/gate (jt.sh, heavy.sh, gate.sh); slots.sh asks this app for a slot over 127.0.0.1 and waits in its queue, \
+~/.claude/gate (jt.sh, heavy.sh, gate.sh); slots.sh asks this app for a turn over 127.0.0.1 and waits in its queue, \
 and falls back to the old file queue when the app is not running, so nothing hangs. Claude Code also has a \
 PreToolUse hook: it moves a raw heavy command into heavy.sh and asks Testdeck first whether the command can run now \
 (foreground, 10-minute timeout) or will queue (background, the agent is notified when it ends). Codex, Gemini and \

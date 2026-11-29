@@ -42,6 +42,17 @@ pub(crate) fn scratch_dir(tag: &str) -> String {
         .into_owned()
 }
 
+/// A test's other scratch folder or file, removed also when the test fails.
+#[cfg(test)]
+pub(crate) struct Scratch(pub PathBuf);
+
+#[cfg(test)]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0).or_else(|_| fs::remove_file(&self.0));
+    }
+}
+
 #[cfg(test)]
 impl Drop for Mirror {
     fn drop(&mut self) {

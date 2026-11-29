@@ -276,6 +276,7 @@ mod tests {
                         max_workers: None,
                         label: None,
                         rdb: false,
+                        pid_start: None,
                     },
                     workers: 1,
                     granted_at,
@@ -287,6 +288,7 @@ mod tests {
                     ram_gb: 0.0,
                     phase: None,
                     lane: None,
+                    run_since: None,
                 });
             }
         }
@@ -378,6 +380,7 @@ mod tests {
     #[test]
     fn a_growing_log_is_work() {
         let log = std::env::temp_dir().join(format!("td-guard-log-{}.log", std::process::id()));
+        let _scratch_log = crate::mirror::Scratch(log.clone());
         std::fs::write(&log, "").unwrap();
         let first = first_stall(Kind::Jest, log.to_str(), |m| {
             std::fs::write(&log, "x".repeat(m as usize + 1)).unwrap();

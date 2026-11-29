@@ -280,6 +280,7 @@ mod tests {
     #[test]
     fn durations_are_averaged_by_label_and_by_kind_in_an_old_database_too() {
         let path = std::env::temp_dir().join(format!("td-history-{}.db", std::process::id()));
+        let _scratch_path = crate::mirror::Scratch(path.clone());
         let _ = std::fs::remove_file(&path);
         // A database of an earlier release has no label and rdb columns; the second open finds them added.
         Connection::open(&path)

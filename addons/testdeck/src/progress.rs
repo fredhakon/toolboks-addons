@@ -178,6 +178,7 @@ mod tests {
     #[test]
     fn the_log_pattern_is_listed_until_it_finds_this_runs_log_then_cached() {
         let root = std::env::temp_dir().join(format!("td-progress-{}", std::process::id()));
+        let _scratch_root = crate::mirror::Scratch(root.clone());
         let _ = std::fs::remove_dir_all(&root);
         let log = |dir: &str, text: &str| {
             std::fs::create_dir_all(root.join(dir)).unwrap();

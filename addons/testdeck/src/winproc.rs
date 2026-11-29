@@ -1,18 +1,19 @@
 //! Real `ProcCtl` on Win32. A ticket's processes are the members of its Windows job object: `track` puts the client
 //! shell into it at the grant, and everything the shell spawns afterwards is born inside it, even when its parent
 //! exits. The job carries the affinity mask and priority class as limits, reports the CPU time of the whole tree and
-//! terminates it in one call. The jobs never get kill-on-close: nothing in them dies when Testdeck exits.
+//! terminates it in one call. The jobs never get kill-on-close: nothing in them dies when Testdeck exits, and an
+//! orderly shutdown lifts their limits (`AppState::lift_limits`).
 //! shortcut: processes a root spawned before `track` are not members. `track` runs at the grant, before the client
 //! knows it was granted, so only a client that registers late (`/started` with a new pid) has such processes.
 use crate::lanes::Mysqld;
 use crate::scheduler::Ticket;
 use crate::state::{ProcCtl, Usage};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use windows::core::{BOOL, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, FILETIME, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, E_ACCESSDENIED, FILETIME, HANDLE};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER,
 };
@@ -54,6 +55,10 @@ impl ProcCtl for WinProc {
         }
     }
 
+    fn start_of(&self, win_pid: u32) -> Option<u64> {
+        process_start(win_pid)
+    }
+
     fn track(&self, t: Ticket, win_pid: u32) {
         let mut g = jobs();
         let known = g.get(&t).map(|e| (e.root, e.job));
@@ -61,7 +66,7 @@ impl ProcCtl for WinProc {
         if known.is_some_and(|(root, _)| root == win_pid) {
             return;
         }
-        record_start(win_pid);
+        let start = process_start(win_pid);
         let mut job = known.and_then(|(_, job)| job);
         let inside = match job {
             Some(h) => assign(handle(h), win_pid),
@@ -75,6 +80,7 @@ impl ProcCtl for WinProc {
             Entry {
                 job,
                 root: win_pid,
+                start,
                 inside,
             },
         );
@@ -84,8 +90,8 @@ impl ProcCtl for WinProc {
         let mut g = jobs();
         // Never over a job `to` already has: that handle and its members would be lost.
         let same = !g.contains_key(&to)
-            && g.get(&from).is_some_and(|e| e.root == win_pid && e.inside)
-            && same_process(win_pid);
+            && g.get(&from)
+                .is_some_and(|e| e.root == win_pid && e.inside && same_start(win_pid, e.start));
         if same {
             if let Some(e) = g.remove(&from) {
                 g.insert(to, e);
@@ -171,17 +177,20 @@ impl ProcCtl for WinProc {
     }
 
     fn client_alive(&self, t: Ticket) -> bool {
-        let root = jobs().get(&t).map(|e| e.root);
-        root.is_some_and(|p| same_process(p) && self.is_alive(p))
+        let root = jobs().get(&t).map(|e| (e.root, e.start));
+        root.is_some_and(|(p, start)| same_start(p, start) && self.is_alive(p))
     }
 
     fn kill(&self, t: Ticket) {
         // The job holds the process objects, not pids, so terminating it can never hit a process that got a pid later.
         self.end_job(t);
-        let root = jobs().get(&t).filter(|e| !e.inside).map(|e| e.root);
-        // A root that could not be put in a job: taskkill by pid (checked against its recorded start).
-        if let Some(pid) = root {
-            self.kill_pid_tree(pid);
+        let root = jobs()
+            .get(&t)
+            .filter(|e| !e.inside)
+            .map(|e| (e.root, e.start));
+        // A root that could not be put in a job: taskkill by pid, only while it is the process that was tracked.
+        if let Some((pid, _)) = root.filter(|&(p, start)| same_start(p, start)) {
+            taskkill_tree(pid);
         }
     }
 
@@ -216,26 +225,28 @@ impl ProcCtl for WinProc {
                 let _ = CloseHandle(handle(h));
             }
         }
-        if !g.values().any(|o| o.root == e.root) {
-            if let Some(m) = STARTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                m.remove(&e.root);
-            }
-        }
     }
 
     fn kill_pid_tree(&self, win_pid: u32) {
-        // Only while the pid is still the process recorded for it (if any). Windows reuses pids quickly.
-        if !same_process(win_pid) {
-            return;
+        // Not when a ticket tracked another process under this pid: Windows reuses pids quickly. A pid no ticket
+        // tracks (an orphan, which the caller has just found again by pid and start time) passes.
+        let reused = jobs()
+            .values()
+            .any(|e| e.root == win_pid && !same_start(win_pid, e.start));
+        if !reused {
+            taskkill_tree(win_pid);
         }
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &win_pid.to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
     }
+}
+
+fn taskkill_tree(win_pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &win_pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// Local wall-clock time as minutes after midnight (the night window).
@@ -316,10 +327,8 @@ fn terminate_member(job: HANDLE, pid: u32) -> bool {
     }
 }
 
-/// Creation time (FILETIME ticks) of each tracked root, recorded by `track`. 0 means it could not be read. A pid
-/// whose creation time differs now belongs to another process: it is neither killed nor taken as the same client.
-static STARTS: Mutex<Option<HashMap<u32, u64>>> = Mutex::new(None);
-
+/// Creation time of a process (FILETIME ticks). A pid whose creation time differs belongs to another process: it is
+/// neither killed nor taken as the same client.
 fn process_start(pid: u32) -> Option<u64> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -336,24 +345,9 @@ fn process_start(pid: u32) -> Option<u64> {
     }
 }
 
-fn record_start(pid: u32) {
-    let t = process_start(pid).unwrap_or(0);
-    STARTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(pid, t);
-}
-
-/// False when `pid` was recorded and is now another process or gone. A pid that was never recorded (an orphan found
-/// by a scan, a test) counts as the same.
-fn same_process(pid: u32) -> bool {
-    let recorded = STARTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|m| m.get(&pid).copied());
-    recorded.is_none_or(|t| process_start(pid) == Some(t))
+/// Whether `pid` is still the process that started at `start`; an unreadable start never matches.
+fn same_start(pid: u32, start: Option<u64>) -> bool {
+    start.is_some() && process_start(pid) == start
 }
 
 /// What is tracked for one ticket, from the grant until `forget`.
@@ -362,6 +356,8 @@ struct Entry {
     job: Option<usize>,
     /// The newest client pid named for the ticket, and whether it is in the job.
     root: u32,
+    /// When the root started, as read by `track`.
+    start: Option<u64>,
     inside: bool,
 }
 
@@ -400,27 +396,43 @@ fn new_job(root: u32) -> Option<HANDLE> {
 }
 
 fn job_members(job: HANDLE) -> Vec<u32> {
-    // usize slots keep the buffer aligned for the struct: 2 header words, then room for 1022 pids.
-    let mut buf = [0usize; 1024];
-    unsafe {
+    members_with_room(job, 1024)
+}
+
+/// The job's member pids, read into `slots` words and into more when they do not fit.
+fn members_with_room(job: HANDLE, mut slots: usize) -> Vec<u32> {
+    // More members can start between two reads, so a few tries.
+    for _ in 0..4 {
+        // usize slots keep the buffer aligned. On x64 the two u32 counts share the first, so the rest hold one pid
+        // each.
+        let mut buf = vec![0usize; slots];
         let list = buf.as_mut_ptr() as *mut JOBOBJECT_BASIC_PROCESS_ID_LIST;
-        if QueryInformationJobObject(
-            Some(job),
-            JobObjectBasicProcessIdList,
-            list as *mut core::ffi::c_void,
-            std::mem::size_of_val(&buf) as u32,
-            None,
-        )
-        .is_err()
-        {
-            return Vec::new();
+        let read = unsafe {
+            QueryInformationJobObject(
+                Some(job),
+                JobObjectBasicProcessIdList,
+                list as *mut core::ffi::c_void,
+                (slots * std::mem::size_of::<usize>()) as u32,
+                None,
+            )
+        };
+        match read {
+            Ok(()) => unsafe {
+                let n = ((*list).NumberOfProcessIdsInList as usize).min(slots - 1);
+                let ids = std::ptr::addr_of!((*list).ProcessIdList) as *const usize;
+                return std::slice::from_raw_parts(ids, n)
+                    .iter()
+                    .map(|&p| p as u32)
+                    .collect();
+            },
+            Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() => {
+                let assigned = unsafe { (*list).NumberOfAssignedProcesses } as usize;
+                slots = (assigned + 16).max(slots * 2);
+            }
+            Err(_) => break,
         }
-        let n = ((*list).NumberOfProcessIdsInList as usize).min(1022);
-        std::slice::from_raw_parts(std::ptr::addr_of!((*list).ProcessIdList) as *const usize, n)
-            .iter()
-            .map(|&p| p as u32)
-            .collect()
     }
+    Vec::new()
 }
 
 /// Pid of the process that listens on TCP `port`, IPv4 or IPv6.
@@ -712,6 +724,15 @@ mod tests {
         let mut root = ping();
         WinProc.track(a, root.id());
         assert!(!WinProc.hand_over(a, b, root.id() + 4), "another shell");
+        // The same pid, but the tracked process started at another time: the pid was reused.
+        let real = jobs().get(&a).unwrap().start;
+        assert_eq!(real, WinProc.start_of(root.id()));
+        for other in [real.map(|s| s + 1), None] {
+            jobs().get_mut(&a).unwrap().start = other;
+            assert!(!WinProc.hand_over(a, b, root.id()), "{other:?}");
+            assert!(!WinProc.client_alive(a), "{other:?}");
+        }
+        jobs().get_mut(&a).unwrap().start = real;
         let mut busy = ping();
         WinProc.track(b, busy.id());
         assert!(!WinProc.hand_over(a, b, root.id()), "b has its own job");
@@ -772,40 +793,53 @@ mod tests {
     }
 
     #[test]
+    fn a_job_with_more_members_than_the_buffer_holds_lists_them_all() {
+        let t = 9011;
+        let mut root = spawn("cmd", &["/c", "ping -n 30 127.0.0.1 >nul"]);
+        WinProc.track(t, root.id());
+        wait_for("the ping", || pings(t).first().copied());
+        let job = handle(jobs().get(&t).unwrap().job.unwrap());
+        let all = job_members(job);
+        assert!(all.len() >= 2, "{all:?}");
+        // Room for one pid.
+        assert_eq!(members_with_room(job, 2).len(), all.len());
+        WinProc.kill(t);
+        let _ = root.wait();
+        WinProc.forget(t);
+    }
+
+    #[test]
     fn a_reused_pid_is_not_killed_by_taskkill() {
         let mut other = ping();
         let pid = other.id();
-        // The ticket recorded another process under this pid: the pid was reused.
-        let stale = process_start(pid).unwrap() + 1;
-        STARTS
-            .lock()
-            .unwrap()
-            .get_or_insert_with(HashMap::new)
-            .insert(pid, stale);
-        assert!(!same_process(pid));
         // A ticket whose root is outside any job is the one case that kills by pid.
-        let t = 9008;
-        jobs().insert(
-            t,
-            Entry {
-                job: None,
-                root: pid,
-                inside: false,
-            },
-        );
-        assert!(!WinProc.client_alive(t));
-        WinProc.kill(t);
-        WinProc.kill_pid_tree(pid);
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(
-            other.try_wait().unwrap().is_none(),
-            "taskkill hit a reused pid"
-        );
-        // Recorded correctly, the same kill reaches the process.
-        record_start(pid);
-        assert!(same_process(pid));
-        WinProc.kill(t);
+        let entry = |start| Entry {
+            job: None,
+            root: pid,
+            start,
+            inside: false,
+        };
+        let (t, newer) = (9008, 9012);
+        let real = process_start(pid);
+        // The ticket tracked another process under this pid (the pid was reused), or could not read its start.
+        for stale in [real.map(|s| s + 1), None] {
+            jobs().insert(t, entry(stale));
+            assert!(!WinProc.client_alive(t));
+            WinProc.kill(t);
+            WinProc.kill_pid_tree(pid);
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                other.try_wait().unwrap().is_none(),
+                "taskkill hit a reused pid"
+            );
+        }
+        // A later ticket of the new process does not change what the old ticket knows.
+        jobs().insert(newer, entry(real));
+        assert!(WinProc.client_alive(newer) && !WinProc.client_alive(t));
+        // Tracked correctly, the same kill reaches the process.
+        WinProc.kill(newer);
         assert!(other.wait().is_ok());
         WinProc.forget(t);
+        WinProc.forget(newer);
     }
 }

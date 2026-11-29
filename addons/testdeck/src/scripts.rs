@@ -15,9 +15,10 @@ pub const SCRIPTS: [(&str, &str); 7] = [
     ("hooks", "test-queue-wrap.js"),
 ];
 
-/// A word a current copy of a script contains, and what a copy without it does wrong.
+/// What a current copy of a script contains outside its `#` comment lines, and what a copy without it does wrong.
 const CURRENT: [(&str, &str, &str); 2] = [
-    ("testdeck-client.sh", "label", "Sends no job label."),
+    // The JSON field as the client's bash string writes it into the request body.
+    ("testdeck-client.sh", r#"\"label\":"#, "Sends no job label."),
     (
         "test-queue-wrap.js",
         "free_cores",
@@ -82,7 +83,7 @@ pub fn check(dirs: &Dirs) -> Vec<Script> {
                 Ok(bytes) => {
                     let text = String::from_utf8_lossy(&bytes);
                     match CURRENT.iter().find(|(n, ..)| *n == name) {
-                        Some(&(_, word, why)) if !text.contains(word) => Status::Older(why),
+                        Some(&(_, word, why)) if !in_code(&text, word) => Status::Older(why),
                         _ if folder == "hooks" && !registered(&dirs.claude) => Status::Unregistered,
                         _ => Status::Present,
                     }
@@ -94,6 +95,11 @@ pub fn check(dirs: &Dirs) -> Vec<Script> {
             }
         })
         .collect()
+}
+
+fn in_code(text: &str, word: &str) -> bool {
+    text.lines()
+        .any(|l| !l.trim_start().starts_with('#') && l.contains(word))
 }
 
 /// A PreToolUse entry of settings.json whose matcher covers Bash and that runs test-queue-wrap.js.
@@ -142,6 +148,7 @@ mod tests {
     #[test]
     fn each_script_reads_present_missing_or_older_and_nothing_is_written() {
         let claude = std::env::temp_dir().join(format!("testdeck-ai-{}", std::process::id()));
+        let _scratch_claude = crate::mirror::Scratch(claude.clone());
         let _ = std::fs::remove_dir_all(&claude);
         let dirs = Dirs {
             gate: claude.join("gate"),
@@ -150,7 +157,11 @@ mod tests {
         std::fs::create_dir_all(&dirs.gate).unwrap();
         std::fs::create_dir_all(claude.join("hooks")).unwrap();
         std::fs::write(dirs.gate.join("jt.sh"), "x").unwrap();
-        std::fs::write(dirs.gate.join("testdeck-client.sh"), "body='{}'").unwrap();
+        // The bare word, and the field in a comment only, prove nothing.
+        let old = r#"label=x
+  # body+=",\"label\":1"
+"#;
+        std::fs::write(dirs.gate.join("testdeck-client.sh"), old).unwrap();
         std::fs::write(claude.join("hooks/test-queue-wrap.js"), "st.free_cores").unwrap();
         let of = |name: &str| {
             let all = check(&dirs);
@@ -168,7 +179,8 @@ mod tests {
             r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"command":"node test-queue-wrap.js"}]}]}}"#,
         )
         .unwrap();
-        std::fs::write(dirs.gate.join("testdeck-client.sh"), r#"label="$l""#).unwrap();
+        let current = r#"body+=",\"label\":\"$l\"""#;
+        std::fs::write(dirs.gate.join("testdeck-client.sh"), current).unwrap();
         assert_eq!(of("hooks/test-queue-wrap.js"), Status::Present);
         assert_eq!(of("gate/testdeck-client.sh"), Status::Present);
         std::fs::write(claude.join("hooks/test-queue-wrap.js"), "st.free_slots").unwrap();

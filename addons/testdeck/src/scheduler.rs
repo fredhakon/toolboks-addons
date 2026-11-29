@@ -14,13 +14,14 @@ pub const QUEUE_POLL_TIMEOUT: Secs = 30.0;
 /// A head that waited this long is granted the fewest workers although other programs keep the CPU busy; with
 /// nothing running, whatever the load.
 pub const STARVATION_SECS: Secs = 120.0;
-/// A job reserves its granted workers' cores until it has run this long, then what it is measured to use.
+/// A job reserves its granted workers' cores until it has run this long (counted again from the "run" phase, and
+/// without limit while it waits for a lane), then what it is measured to use.
 pub const CORE_RESERVE_SECS: Secs = 20.0;
 /// A job's expected RAM that it does not use yet stays reserved this long.
 pub const RAM_PROMISE_SECS: Secs = 60.0;
 /// Safety cap on jobs running at once, whatever is free.
 pub const MAX_RUNNING: u32 = 12;
-/// Cores a running job reserves at least, also while it only waits (for a database lane, say).
+/// Cores a running job reserves at least, also while it does next to nothing.
 const MIN_JOB_CORES: f32 = 0.5;
 /// `jt.sh` never starts jest with more workers than this unless the client says otherwise (`max_workers`).
 const CLIENT_WORKER_CAP: u32 = 8;
@@ -87,6 +88,9 @@ pub struct Request {
     /// The run uses a real-database lane.
     #[serde(default)]
     pub rdb: bool,
+    /// When the process under `win_pid` started, read by the broker when the pid was named; None = unreadable.
+    #[serde(skip)]
+    pub pid_start: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -121,6 +125,8 @@ pub struct Running {
     pub phase: Option<String>,
     /// The database lane it reported.
     pub lane: Option<String>,
+    /// When the phase last changed to "run": the cores are reserved afresh from then.
+    pub run_since: Option<Secs>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,7 +184,8 @@ pub struct Capacity {
     pub ram_free_gb: f32,
     /// Jobs that count towards `MAX_RUNNING`.
     pub jobs: u32,
-    /// Whole cores a new test run could get now; 0 when the queue is closed to it whatever its size.
+    /// Whole cores a new test run could get now; 0 below the 2 it needs to start, or when the queue is closed to
+    /// it whatever its size. (A run of a single test file needs only 1.)
     pub free_cores: u32,
 }
 
@@ -211,7 +218,8 @@ fn worker_cap(cfg: &Config, req: &Request) -> u32 {
 
 fn reserved_cores(r: &Running, now: Secs) -> f32 {
     let used = r.used_cores.unwrap_or(0.0).max(MIN_JOB_CORES);
-    if now - r.granted_at < CORE_RESERVE_SECS {
+    let young = now - r.run_since.unwrap_or(r.granted_at) < CORE_RESERVE_SECS;
+    if young || r.phase.as_deref() == Some("lane-wait") {
         used.max(r.workers as f32)
     } else {
         used
@@ -372,7 +380,11 @@ impl Scheduler {
             ram_promised_gb,
             ram_free_gb,
             jobs,
-            free_cores: if closed { 0 } else { cores_free as u32 },
+            free_cores: if closed || cores_free < 2.0 {
+                0
+            } else {
+                cores_free as u32
+            },
         }
     }
 
@@ -491,6 +503,7 @@ impl Scheduler {
                 ram_gb: 0.0,
                 phase: None,
                 lane: None,
+                run_since: None,
             });
         }
         self.explain(cfg, env, blocked);
@@ -731,6 +744,7 @@ mod tests {
             max_workers: None,
             label: None,
             rdb: false,
+            pid_start: None,
         }
     }
 
@@ -773,6 +787,29 @@ mod tests {
         let old = s.capacity(&cfg(), &env(1020.0, 50.0, 100.0));
         assert_eq!((old.cores_jobs, old.cores_free), (14.5, 13.5));
         assert_eq!(workers(&mut s, &cfg(), &env(1020.0, 50.0, 100.0)), [8]);
+    }
+
+    #[test]
+    fn a_lane_wait_keeps_the_cores_and_the_run_reserves_them_again() {
+        let mut s = queued(&[Kind::Jest]);
+        s.admit(&cfg(), &env(1000.0, 0.0, 100.0));
+        let held = |s: &Scheduler, now| s.capacity(&cfg(), &env(now, 0.0, 100.0)).cores_jobs;
+        s.running[0].phase = Some("lane-wait".into());
+        assert_eq!(held(&s, 2000.0), 8.0);
+        s.running[0].phase = Some("run".into());
+        s.running[0].run_since = Some(2000.0);
+        assert_eq!((held(&s, 2019.0), held(&s, 2020.0)), (8.0, 0.5));
+    }
+
+    #[test]
+    fn free_cores_is_0_below_the_2_a_run_needs() {
+        let free = |cpu| {
+            Scheduler::new()
+                .capacity(&cfg(), &env(1000.0, cpu, 100.0))
+                .free_cores
+        };
+        // 30 usable: 29 busy elsewhere leave 1, 28 leave 2.
+        assert_eq!((free(90.625), free(87.5)), (0, 2));
     }
 
     #[test]

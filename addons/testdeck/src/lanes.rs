@@ -742,12 +742,8 @@ impl Lanes {
         }
     }
 
-    /// The Start button.
+    /// The Start button. No file is read here (the UI thread): the start thread reports what is wrong with the setup.
     pub fn start(self: &Arc<Self>, lane: usize, now: Secs) -> Result<(), String> {
-        let (_, setup) = self.setup()?;
-        if lane >= setup.ports.len() || lane >= setup.scripts.len() {
-            return Err("no start script for this lane (TEAM_RDB_LANE_SCRIPTS)".into());
-        }
         if !self.launch(lane, None, now) {
             return Err("this lane is already starting".into());
         }
@@ -775,7 +771,9 @@ impl Lanes {
 
     fn run_start(&self, i: usize, began: Instant, now: Secs) {
         let result = self.setup().and_then(|(gate, setup)| {
-            let port = setup.ports.get(i).ok_or("the lane is gone")?.0;
+            let Some(&(port, _)) = setup.ports.get(i).filter(|_| i < setup.scripts.len()) else {
+                return Err("no start script for this lane (TEAM_RDB_LANE_SCRIPTS)".into());
+            };
             match self.host.probe(port, &setup.version) {
                 Port::Closed => {}
                 // Up since the last poll: nothing to start.
@@ -834,23 +832,24 @@ impl Lanes {
 
     /// The Stop button. Refused while a job holds the lane or when the port is not a lane's MySQL. The lane's last use
     /// is dated back past the idle limit and the script's own idle stop runs: it takes the lane lock (so a run that
-    /// came first keeps the lane) and asks the server to shut down.
-    pub fn stop(self: &Arc<Self>, lane: usize) -> Result<(), String> {
-        let (gate, setup) = self.setup()?;
-        let Some(&(port, _)) = setup.ports.get(lane) else {
-            return Err("no such lane".into());
-        };
-        if gate.join(LOCKS[lane]).exists() {
-            return Err("A job holds this lane".into());
-        }
-        if !setup.mysqladmin {
-            return Err("TEAM_RDB_MYSQLADMIN is not set".into());
-        }
+    /// came first keeps the lane) and asks the server to shut down. All of it runs on its own thread, so the UI thread
+    /// reads no file; a refusal or failure shows as the lanes' note.
+    pub fn stop(self: &Arc<Self>, lane: usize) {
         self.lock().snapshot.note = None;
         let this = Arc::clone(self);
         std::thread::spawn(move || {
             let name = NAMES[lane];
             let result = (|| {
+                let (gate, setup) = this.setup()?;
+                let Some(&(port, _)) = setup.ports.get(lane) else {
+                    return Err("no such lane".into());
+                };
+                if gate.join(LOCKS[lane]).exists() {
+                    return Err("A job holds this lane".into());
+                }
+                if !setup.mysqladmin {
+                    return Err("TEAM_RDB_MYSQLADMIN is not set".into());
+                }
                 if this.host.probe(port, &setup.version) != Port::Lane {
                     return Err(format!(
                         "port {port} does not answer as MySQL {}",
@@ -874,7 +873,6 @@ impl Lanes {
                 .map(|e| format!("Lane {name} was not stopped: {e}"));
             g.polled = None;
         });
-        Ok(())
     }
 }
 
@@ -969,6 +967,12 @@ TEAM_RDB_IDLE_MIN=20 # minutes
         d
     }
 
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.gate);
+        }
+    }
+
     fn setup(tag: &str) -> (Shared, Arc<Fake>) {
         let gate = scratch(tag);
         std::fs::write(gate.join("team-setup.env"), SETUP).unwrap();
@@ -1004,6 +1008,7 @@ TEAM_RDB_IDLE_MIN=20 # minutes
             max_workers: Some(1),
             label: None,
             rdb,
+            pid_start: None,
         }
     }
 
@@ -1182,9 +1187,6 @@ TEAM_RDB_IDLE_MIN=20 # minutes
         let (s, fake) = setup("stop");
         fake.ports.lock().unwrap().insert(13308, Port::Lane);
         std::fs::create_dir(fake.gate.join(".rdb-lock")).unwrap();
-        assert_eq!(s.lanes.stop(0).unwrap_err(), "A job holds this lane");
-        assert!(!fake.gate.join(".rdb-used-A").exists());
-        std::fs::remove_dir(fake.gate.join(".rdb-lock")).unwrap();
         let note = |part: &str| {
             let deadline = Instant::now() + Duration::from_secs(10);
             while !s.lanes.snapshot().note.is_some_and(|n| n.contains(part)) {
@@ -1192,23 +1194,26 @@ TEAM_RDB_IDLE_MIN=20 # minutes
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
+        s.lanes.stop(0);
+        note("A job holds this lane");
+        assert!(!fake.gate.join(".rdb-used-A").exists());
+        std::fs::remove_dir(fake.gate.join(".rdb-lock")).unwrap();
         fake.ports.lock().unwrap().insert(13308, Port::Other);
-        s.lanes.stop(0).unwrap();
+        s.lanes.stop(0);
         note("does not answer as MySQL");
         assert!(fake.calls.lock().unwrap().is_empty());
         fake.ports.lock().unwrap().insert(13308, Port::Lane);
-        s.lanes.stop(0).unwrap();
+        s.lanes.stop(0);
         assert_eq!(settle(&s, &fake, 1), ["stop-idle idle=true"]);
     }
 
     #[test]
     fn e10_start_refuses_a_foreign_server_a_running_lane_and_a_lane_without_script() {
         let (s, fake) = setup("start");
-        assert!(s
-            .lanes
-            .start(2, 0.0)
-            .unwrap_err()
-            .contains("no start script"));
+        // The setup is read on the start's own thread, so what is wrong with it comes as a toast.
+        s.lanes.start(2, 0.0).unwrap();
+        assert_eq!(settle(&s, &fake, 1), ["toast Lane C did not start"]);
+        fake.calls.lock().unwrap().clear();
         fake.ports.lock().unwrap().insert(13308, Port::Lane);
         s.lanes.start(0, 0.0).unwrap();
         assert!(settle(&s, &fake, 0).is_empty());
@@ -1218,7 +1223,17 @@ TEAM_RDB_IDLE_MIN=20 # minutes
         // Without mysqladmin the script cannot stop a lane.
         let text = SETUP.replace("TEAM_RDB_MYSQLADMIN", "#");
         std::fs::write(fake.gate.join("team-setup.env"), text).unwrap();
-        assert!(s.lanes.stop(0).unwrap_err().contains("TEAM_RDB_MYSQLADMIN"));
+        s.lanes.stop(0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !s
+            .lanes
+            .snapshot()
+            .note
+            .is_some_and(|n| n.contains("TEAM_RDB_MYSQLADMIN"))
+        {
+            assert!(Instant::now() < deadline, "no note about mysqladmin");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         s.lanes.tick(&s, 100.0);
         assert!(s.lanes.snapshot().lanes.is_empty(), "no job, no page");
         s.lanes.viewed(100.0);
@@ -1252,6 +1267,7 @@ TEAM_RDB_IDLE_MIN=20 # minutes
             return;
         }
         let d = scratch("wrapper");
+        let _scratch_d = crate::mirror::Scratch(d.clone());
         let script = d.join("lanes-idle.sh");
         std::fs::write(
             &script,

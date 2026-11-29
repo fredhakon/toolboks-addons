@@ -122,6 +122,15 @@ impl Testdeck {
     }
 }
 
+/// The host said quit: running jobs must not keep limits nobody will lift.
+impl Drop for Testdeck {
+    fn drop(&mut self) {
+        if let Some(core) = &self.core {
+            core.shared.lift_limits();
+        }
+    }
+}
+
 impl Default for Testdeck {
     fn default() -> Self {
         Self::new()

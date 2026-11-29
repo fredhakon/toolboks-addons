@@ -242,7 +242,8 @@ impl Sources {
             }
         }
         // A cache below another listed cache is in that one's size and goes with it: a second row would count it
-        // twice against the total and the cap. A link is not measured into, so what is listed below it stays.
+        // twice against the total and the cap. A link is not measured into, so what is listed below it, or is reached
+        // through one inside it, stays.
         let parents: Vec<PathBuf> = out
             .iter()
             .filter(|f| f.kind == Kind::Cache && !f.link)
@@ -250,7 +251,18 @@ impl Sources {
             .collect();
         out.retain(|f| {
             let p = norm(&f.path);
-            f.kind != Kind::Cache || !parents.iter().any(|d| p != *d && p.starts_with(d))
+            // Every folder between the two is a real one.
+            let measured_in = |d: &PathBuf| {
+                p != *d
+                    && p.starts_with(d)
+                    && !f
+                        .path
+                        .ancestors()
+                        .skip(1)
+                        .take_while(|a| norm(a) != *d)
+                        .any(|a| std::fs::symlink_metadata(a).is_ok_and(|m| is_link(&m)))
+            };
+            f.kind != Kind::Cache || !parents.iter().any(measured_in)
         });
         out
     }
@@ -416,14 +428,6 @@ pub fn auto_safe(f: &Folder, ctx: &Ctx) -> bool {
         }
 }
 
-/// The folders a cleanup deletes: the automatic ones plus those the user ticked (which must still pass `guard`).
-pub fn plan<'a>(folders: &'a [Folder], ticked: &HashSet<PathBuf>, ctx: &Ctx) -> Vec<&'a Folder> {
-    folders
-        .iter()
-        .filter(|f| auto_safe(f, ctx) || (ticked.contains(&f.path) && guard(f, ctx).is_ok()))
-        .collect()
-}
-
 /// Cache folders to delete, oldest first, until the caches fit in `cap` bytes; only ones that pass `guard`.
 pub fn cap_victims<'a>(folders: &'a [Folder], ctx: &Ctx, cap: u64) -> Vec<&'a Folder> {
     let mut total: u64 = folders
@@ -575,6 +579,7 @@ mod tests {
     #[test]
     fn the_auto_clean_removes_only_an_old_unused_run_folder() {
         let root = tmp("autoclean");
+        let _scratch_root = crate::mirror::Scratch(root.clone());
         let (temp, outside) = (root.join("temp"), root.join("outside"));
         file(&outside.join("precious"), 7);
         let now = unix(SystemTime::now());
@@ -678,6 +683,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The folders a cleanup deletes: the automatic ones plus those the user ticked (which must still pass `guard`).
+    fn plan<'a>(folders: &'a [Folder], ticked: &HashSet<PathBuf>, ctx: &Ctx) -> Vec<&'a Folder> {
+        folders
+            .iter()
+            .filter(|f| auto_safe(f, ctx) || (ticked.contains(&f.path) && guard(f, ctx).is_ok()))
+            .collect()
+    }
+
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("testdeck-folders-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -740,6 +753,7 @@ mod tests {
     #[test]
     fn measures_and_discovers_temp_and_project_folders() {
         let t = tmp("measure");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         file(&t.join("jest").join("a").join("x.bin"), 100);
         file(&t.join("jest").join("y.bin"), 50);
         file(&t.join("jt-slots").join("1"), 5);
@@ -784,6 +798,7 @@ mod tests {
     #[test]
     fn size_walk_stops_at_the_deadline() {
         let t = tmp("deadline");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         file(&t.join("jest").join("a"), 10);
         let mut f = Folder {
             path: t.join("jest"),
@@ -806,6 +821,7 @@ mod tests {
     #[test]
     fn classifier_keeps_running_jobs_live_pids_and_young_folders() {
         let t = tmp("classify");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         file(&t.join("jt-1-100").join("a"), 1); // dead, old
         file(&t.join("jt-2-100").join("a"), 1); // alive pid
         file(&t.join("jt-3-100").join("a"), 1); // a running job's shell
@@ -842,6 +858,7 @@ mod tests {
     #[test]
     fn cache_of_a_busy_project_or_cache_dir_stays() {
         let t = tmp("busy");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         let proj = t.join("proj");
         file(
             &proj
@@ -904,7 +921,9 @@ mod tests {
     #[test]
     fn paths_outside_the_roots_are_refused() {
         let t = tmp("outside");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         let victim = tmp("outside-victim");
+        let _scratch_victim = crate::mirror::Scratch(victim.clone());
         file(&victim.join("keep.txt"), 5);
         let s = src(&t, "D:\\nowhere\\tests", "jest");
         let alive = |_| false;
@@ -942,6 +961,7 @@ mod tests {
     #[test]
     fn ticked_folders_still_pass_the_guard() {
         let t = tmp("ticked");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         file(&t.join("jt-8-100").join("a"), 1);
         file(&t.join("jest_a").join("a"), 1);
         let s = src(&t, "D:\\nowhere\\tests", "jest");
@@ -959,6 +979,7 @@ mod tests {
     #[test]
     fn size_cap_removes_the_oldest_caches_first() {
         let t = tmp("cap");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         for n in ["jest_old", "jest_mid", "jest_new"] {
             file(&t.join(n).join("a"), 100);
         }
@@ -995,6 +1016,7 @@ mod tests {
     #[test]
     fn a_cache_inside_a_listed_cache_is_counted_once() {
         let t = tmp("nested");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         let child = t.join("jest_cache").join("child");
         file(&t.join("jest_cache").join("a"), 100);
         file(&child.join("b"), 50);
@@ -1014,8 +1036,35 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_reached_through_a_junction_inside_a_listed_cache_is_counted() {
+        let t = tmp("through");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
+        let target = tmp("through-target");
+        let _scratch_target = crate::mirror::Scratch(target.clone());
+        file(&t.join("jest_cache").join("a"), 100);
+        file(&target.join("sub").join("b"), 50);
+        let link = t.join("jest_cache").join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let command = format!("jest --cacheDirectory=\"{}\"", link.join("sub").display());
+        let s = src(&t, "D:\\nowhere\\tests", &command);
+        let alive = |_| false;
+        let (f, _) = scanned(&s, Busy::default(), &alive, 0);
+        let mut sizes: Vec<_> = f.iter().map(|f| f.size).collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [50, 100]);
+        std::fs::remove_dir(&link).unwrap();
+    }
+
+    #[test]
     fn cleanup_frees_only_the_allowed_folders() {
         let t = tmp("clean");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         file(&t.join("jt-1-100").join("a"), 10); // finished and old
         file(&t.join("jt-2-100").join("a"), 20); // pid alive
         file(&t.join("jest_gone").join("a").join("b"), 40);
@@ -1036,7 +1085,9 @@ mod tests {
     #[test]
     fn a_junction_is_removed_itself_and_never_followed() {
         let t = tmp("junction");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         let target = tmp("junction-target");
+        let _scratch_target = crate::mirror::Scratch(target.clone());
         file(&target.join("precious.txt"), 1000);
         let link = t.join("jest_link");
         let made = std::process::Command::new("cmd")
@@ -1074,7 +1125,9 @@ mod tests {
     #[test]
     fn a_junction_inside_a_folder_is_not_followed_by_measure_or_delete() {
         let t = tmp("junction-in");
+        let _scratch_t = crate::mirror::Scratch(t.clone());
         let target = tmp("junction-in-target");
+        let _scratch_target = crate::mirror::Scratch(target.clone());
         file(&target.join("precious.txt"), 1000);
         file(&t.join("jest_a").join("x"), 3);
         let made = std::process::Command::new("cmd")

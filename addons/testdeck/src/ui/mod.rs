@@ -437,6 +437,7 @@ mod tests {
             ram_gb: 0.0,
             phase: None,
             lane: None,
+            run_since: None,
         });
         c.load.per_ticket.insert(
             873,
@@ -462,6 +463,7 @@ mod tests {
             ended_at: 0.0,
             reason: crate::scheduler::EndReason::Released,
             listed: true,
+            ignored: false,
             processes: 3,
             ram_mb: 1434.0,
             client_alive: false,
@@ -589,6 +591,7 @@ mod tests {
     fn the_cleanup_page_lists_leftovers_orphans_and_jest_folders() {
         let (mut app, shared) = app();
         let dir = scratch(&mut app, "cleanup");
+        let _scratch_dir = crate::mirror::Scratch(dir.clone());
         busy(&shared);
         app.orphans.seed(vec![crate::orphans::Orphan {
             pid: 41288,
@@ -645,6 +648,7 @@ mod tests {
     fn an_idle_cleanup_page_wakes_for_its_next_scan_and_not_every_frame() {
         let (mut app, _) = app();
         let dir = scratch(&mut app, "wake");
+        let _scratch_dir = crate::mirror::Scratch(dir.clone());
         app.orphans.seed(Vec::new());
         let delay = draw_when(&mut app, CLEANUP_PAGE, 1000.0, |a| a.disk.ready()).1;
         assert!(
@@ -658,6 +662,7 @@ mod tests {
     fn the_settings_page_has_the_designs_cards_and_the_script_check() {
         let (mut app, shared) = app();
         let dir = scratch(&mut app, "settings");
+        let _scratch_dir = crate::mirror::Scratch(dir.clone());
         busy(&shared);
         shared.lock().script_seen = Some(15 * 60 + 42);
         // The suite lists read known-red.txt beside config.toml.
@@ -949,6 +954,7 @@ mod tests {
             ..Deps::fake()
         });
         let dir = scratch(&mut app, "click");
+        let _scratch_dir = crate::mirror::Scratch(dir.clone());
         app.orphans.seed(Vec::new());
         for ticket in [11, 12] {
             shared.lock().ended.push(Leftover {
@@ -960,12 +966,13 @@ mod tests {
                 ended_at: -1000.0,
                 reason: crate::scheduler::EndReason::Released,
                 listed: true,
+                ignored: false,
                 processes: 1,
                 ram_mb: 1.0,
                 client_alive: false,
             });
         }
-        let listed = || -> Vec<u64> { shared.lock().ended.iter().map(|e| e.ticket).collect() };
+        let listed = || -> Vec<u64> { shared.lock().leftovers().map(|e| e.ticket).collect() };
         draw_when(&mut app, CLEANUP_PAGE, 1200.0, |a| a.disk.ready());
         let ctx = egui::Context::default();
 
@@ -1002,6 +1009,7 @@ mod tests {
     fn a_typed_flaky_suite_is_saved_when_the_box_or_the_page_is_left() {
         let (mut app, shared) = app();
         let dir = scratch(&mut app, "flaky");
+        let _scratch_dir = crate::mirror::Scratch(dir.clone());
         let saved = dir.join("config.toml");
         {
             let mut c = shared.lock();

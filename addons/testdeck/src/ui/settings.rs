@@ -431,6 +431,7 @@ mod tests {
     #[test]
     fn a_change_applies_at_once_but_not_while_it_is_dragged() {
         let dir = std::env::temp_dir().join(format!("testdeck-settings-{}", std::process::id()));
+        let _scratch_dir = crate::mirror::Scratch(dir.clone());
         let path = dir.join("config.toml");
         let base = Config {
             mirror_dir: dir.join("mirror").to_string_lossy().into_owned(),

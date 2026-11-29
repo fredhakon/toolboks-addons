@@ -193,6 +193,7 @@ mod tests {
     #[test]
     fn save_goes_through_a_rename_and_loads_back() {
         let dir = scratch("save");
+        let _scratch_dir = crate::mirror::Scratch(dir.clone());
         let path = dir.join("config.toml");
         let cfg = Config {
             port: 4711,
@@ -215,6 +216,7 @@ mod tests {
     #[test]
     fn an_old_config_with_the_slot_settings_loads_and_keeps_its_preset() {
         let dir = scratch("old");
+        let _scratch_dir = crate::mirror::Scratch(dir.clone());
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         std::fs::write(
@@ -251,6 +253,7 @@ mod tests {
     fn old_run_folder_cleanup_is_on_unless_the_saved_config_says_otherwise() {
         assert!(Config::default().disk_auto_clean_jt);
         let dir = scratch("jt");
+        let _scratch_dir = crate::mirror::Scratch(dir.clone());
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         std::fs::write(&path, "port = 1\n").unwrap();

@@ -281,6 +281,7 @@ mod tests {
     #[tokio::test]
     async fn cache_answers_are_counted_and_a_hit_goes_on_the_ribbon() {
         let dir = std::env::temp_dir().join(format!("td-cache-count-{}", std::process::id()));
+        let _scratch_dir = crate::mirror::Scratch(dir.clone());
         std::fs::create_dir_all(&dir).unwrap();
         let s = AppState::new(
             Default::default(),

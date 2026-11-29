@@ -425,6 +425,7 @@ mod tests {
     #[test]
     fn a_cache_says_whether_it_is_in_use_or_its_worktree_is_gone() {
         let root = std::env::temp_dir().join(format!("testdeck-disk-view-{}", std::process::id()));
+        let _scratch_root = crate::mirror::Scratch(root.clone());
         let temp = root.join("temp");
         let cache = temp.join("caches").join("wb461");
         std::fs::create_dir_all(&cache).unwrap();

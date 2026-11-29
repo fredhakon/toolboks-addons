@@ -140,6 +140,7 @@ async fn acquire(State(s): State<Shared>, Json(b): Json<AcquireBody>) -> Respons
                 max_workers: b.max_workers,
                 label: b.label,
                 rdb: b.rdb,
+                pid_start: None,
             };
             (s.acquire(req), true)
         }

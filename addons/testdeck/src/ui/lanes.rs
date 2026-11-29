@@ -269,7 +269,8 @@ fn buttons(ui: &mut Ui, st: &mut State, l: &Lane, i: usize, now: f64, shared: &S
                 None => stop,
             };
             if theme::clicked(ui, &stop, ("lane-stop", i)) {
-                st.error = shared.lanes.stop(i).err();
+                st.error = None;
+                shared.lanes.stop(i);
             }
             // Said in words too: a disabled button alone does not tell why.
             if let Some(why) = l.stop_refused {

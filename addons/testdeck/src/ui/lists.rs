@@ -61,7 +61,8 @@ pub(crate) fn flaky(ui: &mut Ui, st: &mut State, list: &mut Vec<String>) {
         .desired_width(f32::INFINITY);
     let r = ui.add(edit);
     st.flaky_unsaved |= r.changed();
-    if !r.has_focus() {
+    // Also when the window loses the focus: the process may end while the box still has it.
+    if !r.has_focus() || !ui.input(|i| i.focused) {
         st.commit(list);
     }
 }
@@ -143,4 +144,40 @@ fn save(k: &mut Known, path: &Path) -> Result<String, String> {
     k.text = text.clone();
     k.on_disk = text;
     Ok("Saved.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_typed_suite_is_committed_when_the_window_loses_the_focus() {
+        let ctx = egui::Context::default();
+        let mut st = State::default();
+        let mut list = Vec::new();
+        let mut frame = |focused, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                focused,
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| flaky(ui, &mut st, &mut list))
+                .textures_delta
+                .clear();
+            list.clone()
+        };
+        let tab = egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        frame(true, Vec::new());
+        frame(true, vec![tab]);
+        frame(true, Vec::new());
+        let typed = frame(true, vec![egui::Event::Text("a/b".into())]);
+        assert!(typed.is_empty(), "the box still has the focus");
+        assert_eq!(frame(false, Vec::new()), ["a/b"]);
+    }
 }

@@ -193,6 +193,7 @@ mod tests {
             ended_at: 0.0,
             reason: crate::scheduler::EndReason::Released,
             listed: false,
+            ignored: false,
             processes: 1,
             ram_mb: 0.0,
             client_alive: false,

@@ -66,6 +66,8 @@ struct Job {
     requester: String,
     granted_at: Secs,
     requeue_ok: bool,
+    /// The client reports that it waits for a database lane.
+    lane_wait: bool,
 }
 
 pub fn tick(s: &AppState, now: Secs) {
@@ -83,6 +85,7 @@ pub fn tick(s: &AppState, now: Secs) {
                 requester: r.req.requester.clone(),
                 granted_at: r.granted_at,
                 requeue_ok: r.req.requeue_ok,
+                lane_wait: r.phase.as_deref() == Some("lane-wait"),
             })
             .collect();
         (
@@ -130,7 +133,10 @@ pub fn tick(s: &AppState, now: Secs) {
         };
         let log_len = progress.get(&j.ticket).map_or(0, |p| p.log_len);
         let a = g.activity.entry(j.ticket).or_default();
-        if a.stalled(now, load, log_len, window) {
+        // A job that waits for a lane has nothing to do yet, whatever runs in it: it counts as only shells.
+        let mut load = *load;
+        load.native &= !j.lane_wait;
+        if a.stalled(now, &load, log_len, window) {
             stalled.insert(j.ticket);
             if g.toasted.insert(j.ticket) {
                 let body = format!(
@@ -138,6 +144,10 @@ pub fn tick(s: &AppState, now: Secs) {
                     j.requester
                 );
                 eprintln!("testdeck: ticket {} stalled ({body})", j.ticket);
+                s.lock().log_guard(format!(
+                    "Marked {} as stalled after {stall_minutes} min without CPU use or log output.",
+                    j.requester
+                ));
                 notify::toast("Testdeck: a job stalled", &body);
             }
         }
@@ -198,6 +208,8 @@ pub fn tick(s: &AppState, now: Secs) {
         );
         ("Testdeck: low RAM, job killed", body)
     };
+    s.lock().log_guard(body.clone());
+    s.repaint();
     eprintln!("testdeck: RAM guard, ticket {}: {body}", j.ticket);
     notify::toast(title, &body);
 }
@@ -340,6 +352,35 @@ mod tests {
         assert_eq!(first_stall(Kind::Jest, None, busy), None);
         // A lane wait: only shells in the job.
         assert_eq!(first_stall(Kind::Jest, None, |_| (0.0, false)), None);
+    }
+
+    #[test]
+    fn a_job_waiting_for_a_lane_is_never_marked_stalled() {
+        let (_, s) = setup(0, &[(10, Kind::Jest, false, 0.0)]);
+        {
+            let mut c = s.lock();
+            c.load.ram_free_gb = 8.0;
+            c.sched.running[0].phase = Some("lane-wait".into());
+        }
+        // A native process with no CPU use and no log: stalled in any other phase.
+        let load = JobLoad {
+            native: true,
+            ..Default::default()
+        };
+        let minute = |m: u32| {
+            s.lock().load.per_ticket.insert(10, load);
+            tick(&s, f64::from(m) * 60.0);
+            let stalled = s.lock().sched.running[0].stalled;
+            stalled
+        };
+        for m in 0..=25 {
+            assert!(!minute(m), "stalled at minute {m} while waiting for a lane");
+        }
+        s.lock().sched.running[0].phase = Some("run".into());
+        // The stall time counts from the end of the wait, not from the grant.
+        assert!(!minute(26));
+        assert!((27..=40).any(minute));
+        assert!(s.lock().guard_log[0].1.contains("stalled"));
     }
 
     #[test]

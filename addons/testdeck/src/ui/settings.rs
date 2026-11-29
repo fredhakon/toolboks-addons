@@ -6,7 +6,7 @@ use egui::{DragValue, Ui};
 #[derive(Default)]
 pub(crate) struct State {
     draft: Option<Config>,
-    /// The config as of the last frame: a draft without edits follows changes made elsewhere (the test load slider).
+    /// The config as of the last frame: what the draft's edits are measured against.
     base: Option<Config>,
     /// Ok = saved, Err = what went wrong.
     result: Option<Result<(), String>>,
@@ -21,9 +21,10 @@ pub(crate) fn show(ui: &mut Ui, st: &mut State, current: &Config, shared: &Share
         lists,
     } = st;
     // Taken out while drawing so the closures below can borrow it; put back unless reverted.
-    let mut d = match draft.take() {
-        Some(d) if base.as_ref() == Some(current) || base.as_ref() != Some(&d) => d,
-        _ => current.clone(),
+    let mut d = match (draft.take(), base.as_ref()) {
+        (Some(d), Some(base)) if base != current => rebase(base, &d, current),
+        (Some(d), _) => d,
+        (None, _) => current.clone(),
     };
     *base = Some(current.clone());
     let dirty = d != *current;
@@ -48,7 +49,7 @@ pub(crate) fn show(ui: &mut Ui, st: &mut State, current: &Config, shared: &Share
             num(ui, "Workers per jest run, at most", "A script that sends no cap of its own never gets more than 8", &mut d.max_workers_per_job, 1..=32, "");
         });
         section(ui, "disk", "Disk", |ui| {
-            row(ui, "Warn above", "The Disk page shows a warning when jest folders use more than this", |ui| {
+            row(ui, "Warn above", "The Cleanup page shows a warning when jest folders use more than this", |ui| {
                 ui.add(DragValue::new(&mut d.disk_limit_gb).range(1.0..=2000.0).speed(0.5).fixed_decimals(0).suffix(" GB"));
             });
             flag(ui, "Remove old run folders", "Every 30 minutes, deletes finished jt-* folders in %TEMP% that are over 24 hours old and that no running job uses", &mut d.disk_auto_clean_jt);
@@ -90,7 +91,7 @@ pub(crate) fn show(ui: &mut Ui, st: &mut State, current: &Config, shared: &Share
         section(ui, "broker", "Broker", |ui| {
             num(ui, "Port", "On 127.0.0.1 only. A change rebinds at once; clients must use the new port", &mut d.port, 1024..=65535, "");
             num(ui, "Heartbeat timeout", "A running job that stays silent this long is released", &mut d.heartbeat_timeout_secs, 5..=600, " s");
-            row(ui, "Slot folder", "Empty uses %TEMP%\\jt-slots, where the old scripts look", |ui| {
+            row(ui, "File queue folder", "Empty uses %TEMP%\\jt-slots, where the old scripts look", |ui| {
                 ui.add(egui::TextEdit::singleline(&mut d.mirror_dir).hint_text("%TEMP%\\jt-slots").desired_width(220.0));
             });
         });
@@ -137,6 +138,23 @@ pub(crate) fn show(ui: &mut Ui, st: &mut State, current: &Config, shared: &Share
     if !revert {
         *draft = Some(d);
     }
+}
+
+/// `current` with the fields the draft changed from `base`: what was changed elsewhere meanwhile (the lane switch on
+/// DB lanes, the load on Overview) is kept, and Apply writes only the edits made here.
+fn rebase(base: &Config, draft: &Config, current: &Config) -> Config {
+    use serde_json::{to_value, Value};
+    let (Ok(Value::Object(base)), Ok(Value::Object(draft_map)), Ok(Value::Object(mut merged))) =
+        (to_value(base), to_value(draft), to_value(current))
+    else {
+        return draft.clone();
+    };
+    for (key, value) in draft_map {
+        if base.get(&key) != Some(&value) {
+            merged.insert(key, value);
+        }
+    }
+    serde_json::from_value(Value::Object(merged)).unwrap_or_else(|_| draft.clone())
 }
 
 fn apply(d: &Config, shared: &Shared) -> Result<(), String> {
@@ -234,4 +252,37 @@ fn flag(ui: &mut Ui, label: &str, hint: &str, v: &mut bool) {
     row(ui, label, hint, |ui| {
         toolboks_shared::ui::toggle_switch(ui, v);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_edited_draft_keeps_what_was_changed_elsewhere() {
+        let base = Config::default();
+        let mut draft = base.clone();
+        draft.stall_minutes = 33;
+        // The DB lanes page switches the early start off while the draft is open.
+        let mut current = base.clone();
+        current.lane_prewarm = false;
+        let merged = rebase(&base, &draft, &current);
+        assert!(!merged.lane_prewarm);
+        assert_eq!(merged.stall_minutes, 33);
+
+        let shared = crate::state::AppState::new(base.clone(), None, crate::state::Deps::fake());
+        let mut st = State::default();
+        let ctx = egui::Context::default();
+        let frame = |st: &mut State, current: &Config| {
+            ctx.run_ui(Default::default(), |ui| show(ui, st, current, &shared))
+                .textures_delta
+                .clear();
+        };
+        frame(&mut st, &base);
+        st.draft.as_mut().unwrap().stall_minutes = 33;
+        frame(&mut st, &current);
+        let draft = st.draft.unwrap();
+        assert!(!draft.lane_prewarm);
+        assert_eq!(draft.stall_minutes, 33);
+    }
 }

@@ -131,7 +131,76 @@ pub struct Load {
     pub per_ticket: HashMap<Ticket, JobLoad>,
 }
 
-pub const LOAD_HISTORY_SECS: Secs = 300.0;
+pub const LOAD_HISTORY_SECS: Secs = RIBBON_SECS;
+
+/// How far back the Overview ribbon (load, job starts and ends) goes.
+pub const RIBBON_SECS: Secs = 1800.0;
+/// Most ended jobs the ribbon keeps, however fast they end.
+const RIBBON_JOBS: usize = 200;
+/// Guard messages the Overview keeps.
+const GUARD_LOG: usize = 5;
+
+/// How an entry of the ribbon ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Passed,
+    Failed,
+    /// Released without an exit code.
+    Ended,
+    Requeued,
+    Killed,
+    /// No heartbeat any more.
+    Lost,
+    /// Answered by the result cache; never a job.
+    Cached,
+}
+
+impl Outcome {
+    fn of(reason: EndReason, exit_code: Option<i32>) -> Self {
+        match (reason, exit_code) {
+            (EndReason::Requeued, _) => Self::Requeued,
+            (EndReason::Killed, _) => Self::Killed,
+            (EndReason::Stale, _) => Self::Lost,
+            (EndReason::Released, Some(0)) => Self::Passed,
+            (EndReason::Released, Some(_)) => Self::Failed,
+            (EndReason::Released, None) => Self::Ended,
+        }
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Ended => "ended",
+            Self::Requeued => "requeued",
+            Self::Killed => "killed",
+            Self::Lost => "lost",
+            Self::Cached => "from cache",
+        }
+    }
+}
+
+/// One ended job (or cache answer) of the last `RIBBON_SECS`.
+#[derive(Clone, Debug)]
+pub struct Done {
+    pub start: Secs,
+    pub end: Secs,
+    /// Empty for a cache answer: the client does not name itself there.
+    pub requester: String,
+    pub label: String,
+    pub outcome: Outcome,
+}
+
+/// Result cache answers since Testdeck started.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CacheStats {
+    /// Answered from a stored result.
+    pub hits: u32,
+    /// Answered by joining an identical run that was in progress.
+    pub joined: u32,
+    /// Had to run.
+    pub misses: u32,
+}
 
 impl Load {
     /// Appends a point and drops the ones older than `LOAD_HISTORY_SECS`.
@@ -252,8 +321,14 @@ pub struct Core {
     pub ended: Vec<Leftover>,
     /// (time, job CPU seconds) of the last sample per running ticket.
     meter: HashMap<Ticket, (Secs, f64)>,
-    /// Average durations by `history::stat_key`, filled from history; the expected time of a job.
-    pub job_stats: HashMap<String, Secs>,
+    /// (seconds, runs) by `history::stat_key`: loaded from history once at start, then added to as jobs end. Their
+    /// average is the expected time of a job.
+    pub job_stats: HashMap<String, (f64, f64)>,
+    /// Ended jobs of the last `RIBBON_SECS`, oldest first.
+    pub ribbon: VecDeque<Done>,
+    /// What the guard did, newest first: (local minutes of the day, message).
+    pub guard_log: VecDeque<(u32, String)>,
+    pub cache_stats: CacheStats,
     /// The tray toggle.
     pub user_mode_manual: bool,
     pub idle_secs: Option<u64>,
@@ -286,7 +361,27 @@ impl Core {
                 self.job_stats
                     .get(&crate::history::stat_key(req.kind, rdb, l))
             })
-            .copied()
+            .map(|(secs, runs)| secs / runs)
+    }
+
+    /// Adds to the ribbon and drops what is too old or too much.
+    pub fn push_done(&mut self, done: Done) {
+        let now = done.end;
+        self.ribbon.push_back(done);
+        while self.ribbon.len() > RIBBON_JOBS
+            || self
+                .ribbon
+                .front()
+                .is_some_and(|d| now - d.end > RIBBON_SECS)
+        {
+            self.ribbon.pop_front();
+        }
+    }
+
+    pub fn log_guard(&mut self, message: String) {
+        self.guard_log
+            .push_front((crate::winproc::local_minutes(), message));
+        self.guard_log.truncate(GUARD_LOG);
     }
 
     pub fn env(&self, now: Secs) -> Env {
@@ -458,6 +553,8 @@ pub struct AppState {
     pub core: Mutex<Core>,
     /// Woken on every state change; long-polls wait on it.
     pub notify: Notify,
+    /// The context the pages draw on, so a state change can ask for a frame.
+    pub ui_ctx: Mutex<Option<egui::Context>>,
     pub proc_ctl: Arc<dyn ProcCtl>,
     pub sink: Arc<dyn JobSink>,
     pub idle: Arc<dyn IdleSource>,
@@ -490,6 +587,9 @@ impl AppState {
             ended: Vec::new(),
             meter: HashMap::new(),
             job_stats: HashMap::new(),
+            ribbon: VecDeque::new(),
+            guard_log: VecDeque::new(),
+            cache_stats: CacheStats::default(),
             user_mode_manual: false,
             idle_secs: deps.idle.idle_secs(),
             foreign_busy: mirror.foreign_busy(),
@@ -500,6 +600,7 @@ impl AppState {
         Arc::new(Self {
             core: Mutex::new(core),
             notify: Notify::new(),
+            ui_ctx: Mutex::new(None),
             proc_ctl: deps.proc_ctl,
             sink: deps.sink,
             idle: deps.idle,
@@ -528,7 +629,20 @@ impl AppState {
         self.epoch_unix + t
     }
 
+    /// Asks the host for a new frame; nothing happens before a page was drawn.
+    pub fn repaint(&self) {
+        let ctx = self
+            .ui_ctx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
+    }
+
     fn changed(&self) {
+        self.repaint();
         self.notify.notify_waiters();
     }
 
@@ -929,6 +1043,33 @@ impl AppState {
             job.failing_suites = res.failing_suites;
         }
         self.sink.record(&job);
+        {
+            let mut c = self.lock();
+            if f.reason == EndReason::Released {
+                // The keys `History::job_averages` builds from the same row.
+                let rdb = crate::history::is_rdb(job.rdb, &job.command);
+                let label =
+                    crate::history::label_of(job.label.as_deref(), &job.command, job.suites_total);
+                for l in [label.as_str(), ""] {
+                    let key = crate::history::stat_key(job.kind, rdb, l);
+                    let sum = c.job_stats.entry(key).or_default();
+                    *sum = (sum.0 + job.duration_secs, sum.1 + 1.0);
+                }
+            }
+            c.push_done(Done {
+                start: r.granted_at,
+                end: f.ended_at,
+                requester: job.requester.clone(),
+                label: crate::history::label_of(
+                    r.req.label.as_deref(),
+                    &r.req.command,
+                    r.req.suites,
+                ),
+                outcome: Outcome::of(f.reason, f.exit_code),
+            });
+        }
+        // The release already asked for a frame, before the ribbon had this job.
+        self.repaint();
         self.toast_end(&job);
     }
 
@@ -1526,5 +1667,39 @@ mod tests {
         s.lock().sched.paused = false;
         assert!(woken(&s), "the tick granted the waiting job");
         assert!(!woken(&s), "nothing changed again");
+    }
+
+    #[test]
+    fn an_ended_job_goes_on_the_ribbon_and_into_the_usual_time() {
+        let s = AppState::new(Config::default(), None, Deps::fake());
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "kind": "jest", "cwd": "", "command": "jt.sh meta/", "requester": "wB1", "priority": 0
+        }))
+        .unwrap();
+        for (granted_at, exit_code) in [(0.0, 0), (10.0, 1)] {
+            s.finish(Finished {
+                run: crate::scheduler::Running {
+                    ticket: 1,
+                    req: request.clone(),
+                    workers: 1,
+                    granted_at,
+                    last_heartbeat: granted_at,
+                    below_normal: false,
+                    stalled: false,
+                    cpu_mask: 0,
+                    used_cores: None,
+                    ram_gb: 0.0,
+                    phase: None,
+                    lane: None,
+                },
+                exit_code: Some(exit_code),
+                reason: EndReason::Released,
+                ended_at: 40.0,
+            });
+        }
+        let c = s.lock();
+        let ended: Vec<_> = c.ribbon.iter().map(|d| d.outcome).collect();
+        assert_eq!(ended, [Outcome::Passed, Outcome::Failed]);
+        assert_eq!(c.expected_secs(&request), Some(35.0));
     }
 }

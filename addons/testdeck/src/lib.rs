@@ -30,9 +30,7 @@ use std::sync::{Arc, Mutex};
 use toolboks_addon_sdk::{NativeAddon, StatusItem, TrayItem};
 
 pub const ID: &str = "toolboks.testdeck";
-pub const PAGES: [&str; 8] = [
-    "Overview", "History", "Agents", "DB lanes", "Orphans", "Disk", "AI setup", "Settings",
-];
+pub const PAGES: [&str; 4] = ["Overview", "DB lanes", "Cleanup", "Settings"];
 
 /// `<Toolboks data folder>/addon-data/toolboks.testdeck`.
 pub fn data_dir() -> PathBuf {
@@ -96,7 +94,7 @@ pub struct Testdeck {
 }
 
 impl Testdeck {
-    /// Does what the standalone `main` did: one instance per data folder, config, history, the 30 s stats thread
+    /// Does what the standalone `main` did: one instance per data folder, config, history
     /// and the broker on its own tokio runtime. Never waits for the port, so the first frame comes at once; a
     /// failure becomes an in-page error and the add-on keeps running (exiting would only restart it).
     pub fn new() -> Self {
@@ -158,13 +156,9 @@ fn start() -> anyhow::Result<Core> {
         load: Box::new(sysmon::SysMon::default()),
     };
     let shared = AppState::new(config, Some(path), deps);
-    // Every 30 s: the average durations the progress bars read, so it does not need a page open.
-    let (s, h) = (shared.clone(), history.clone());
-    std::thread::spawn(move || loop {
-        let stats = h.job_averages();
-        s.lock().job_stats = stats;
-        std::thread::sleep(std::time::Duration::from_secs(30));
-    });
+    // The usual durations, read once; every job that ends is added in memory.
+    let stats = history.job_averages();
+    shared.lock().job_stats = stats;
     // Every 30 minutes: the automatic jest folder cleanup, when the config turns it on (off by default).
     let (s, h) = (shared.clone(), history.clone());
     std::thread::spawn(move || loop {
@@ -254,7 +248,7 @@ impl NativeAddon for Testdeck {
         self.page
     }
 
-    /// Drops the page caches (the history query, the jest log tracker); the broker keeps running.
+    /// Drops the page state; the broker keeps running.
     fn suspend(&mut self) {
         self.app = None;
     }

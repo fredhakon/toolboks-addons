@@ -1,48 +1,50 @@
-//! The Testdeck pages: a header strip with the counts and the global switches, the banners, then the page the host
-//! sidebar picked. Each frame copies what it draws out of the core in one short lock (`Snapshot`) and draws from the
-//! copy.
-mod agents;
+//! The Testdeck pages. Each frame copies what it draws out of the core in one short lock (`Snapshot`) and draws from
+//! the copy. A frame is asked for on a state change, once a second while a job runs or waits or a lane starts, and every
+//! five seconds (the lane poll) while an idle Overview or DB lanes page shows.
 mod ai;
 mod disk;
-mod graphs;
-mod history_view;
 mod lanes;
 mod lists;
 mod orphans;
-mod queue;
-mod running;
+mod overview;
+mod rail;
 mod settings;
 mod theme;
-mod timeline;
 
 use crate::config::Config;
-use crate::history::{History, JobRow};
+use crate::history::History;
 use crate::progress::JobProgress;
 use crate::scheduler::{Kind, Ticket};
-use crate::state::{JobLoad, Leftover, LoadPoint, Shared};
-use egui::{Align, RichText};
+use crate::state::{CacheStats, Done, JobLoad, Leftover, LoadPoint, Shared};
+use egui::RichText;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use theme::{AMBER, TEXT2, TEXT3};
+use std::time::Duration;
 
 /// The page indexes, in `crate::PAGES` order.
-const HISTORY_PAGE: usize = 1;
+const OVERVIEW_PAGE: usize = 0;
+const LANES_PAGE: usize = 1;
+const CLEANUP_PAGE: usize = 2;
+/// How often an idle live page redraws: the rate of the lane poll.
+const IDLE_REPAINT: Duration = Duration::from_secs(5);
 
 pub(crate) struct RunRow {
     pub ticket: Ticket,
     pub kind: Kind,
     pub requester: String,
     pub command: String,
+    /// What the work is called: the client's label, else the first test path of the command.
+    pub label: String,
     pub workers: u32,
     pub elapsed: f64,
+    /// From the job object; None until the first sample.
     pub load: Option<JobLoad>,
-    /// Average duration of this command in history.
+    /// Average duration of this work in history.
     pub expected_secs: Option<f64>,
-    pub below_normal: bool,
     pub stalled: bool,
-    /// CPU cores the job is locked to; 0 = not locked.
-    pub cpu_mask: u64,
+    /// What the client reported: "lane-wait", "lane-start", "run".
+    pub phase: Option<String>,
+    pub lane: Option<String>,
 }
 
 pub(crate) struct QueueRow {
@@ -50,34 +52,40 @@ pub(crate) struct QueueRow {
     pub kind: Kind,
     pub requester: String,
     pub command: String,
-    pub priority: i32,
+    pub label: String,
+    pub rdb: bool,
     pub waited: f64,
     /// Why it has not started, in plain words.
     pub why: String,
 }
 
 pub(crate) struct Snapshot {
-    /// The broker clock as unix seconds, to place history rows on the same axis.
+    /// The broker clock, and the same instant as unix seconds.
+    pub now: f64,
     pub now_unix: f64,
     pub running: Vec<RunRow>,
     pub queue: Vec<QueueRow>,
     /// Suite progress of the running jest jobs.
     pub progress: HashMap<Ticket, JobProgress>,
     pub leftovers: Vec<Leftover>,
-    /// Whole cores a new job could get now.
-    pub free_cores: u32,
     pub paused: bool,
     /// Manual toggle or auto-detected.
     pub user_mode: bool,
     pub user_manual: bool,
     pub idle_secs: Option<u64>,
     pub foreign_busy: u32,
-    pub cpu_avg: f32,
+    pub cores_usable: u32,
+    pub cores_owner: u32,
+    /// Cores the whole PC keeps busy (10 s average).
+    pub cpu_busy: f32,
     pub ram_free_gb: f32,
     pub ram_total_gb: f32,
     pub points: Vec<LoadPoint>,
+    pub ribbon: Vec<Done>,
+    pub guard_log: Vec<(u32, String)>,
+    pub cache: CacheStats,
+    pub lanes: crate::lanes::Snapshot,
     pub config: Config,
-    pub bound_port: Option<u16>,
     /// The gate waiting for Allow / Later, with its requester.
     pub gate_asking: Option<(Ticket, String)>,
 }
@@ -88,11 +96,17 @@ pub(crate) struct Hub {
     pub history: Arc<History>,
 }
 
+fn label_of(req: &crate::scheduler::Request) -> String {
+    let label = crate::history::label_of(req.label.as_deref(), &req.command, req.suites);
+    strip_gate_script(&label).to_string()
+}
+
 impl Hub {
     pub fn snapshot(&self) -> Snapshot {
         let shared = &self.shared;
         let now = shared.now();
         let gate_asking = shared.gate_asking();
+        let lanes = shared.lanes.snapshot();
         let c = shared.lock();
         let running = c
             .sched
@@ -103,13 +117,14 @@ impl Hub {
                 kind: r.req.kind,
                 requester: r.req.requester.clone(),
                 command: r.req.command.clone(),
+                label: label_of(&r.req),
                 workers: r.workers,
                 elapsed: (now - r.granted_at).max(0.0),
                 load: c.load.per_ticket.get(&r.ticket).copied(),
                 expected_secs: c.expected_secs(&r.req),
-                below_normal: r.below_normal,
                 stalled: r.stalled,
-                cpu_mask: r.cpu_mask,
+                phase: r.phase.clone(),
+                lane: r.lane.clone(),
             })
             .collect();
         let queue = c
@@ -121,114 +136,50 @@ impl Hub {
                 kind: q.req.kind,
                 requester: q.req.requester.clone(),
                 command: q.req.command.clone(),
-                priority: q.req.priority,
+                label: label_of(&q.req),
+                rdb: crate::history::is_rdb(q.req.rdb, &q.req.command),
                 waited: (now - q.enqueued_at).max(0.0),
                 why: q.why.clone(),
             })
             .collect();
+        let capacity = c.capacity(now);
         Snapshot {
+            now,
             now_unix: shared.to_unix(now),
             running,
             queue,
             progress: c.progress.clone(),
             leftovers: c.leftovers().cloned().collect(),
-            free_cores: c.capacity(now).free_cores,
             paused: c.sched.paused,
             user_mode: c.user_mode(),
             user_manual: c.user_mode_manual,
             idle_secs: c.idle_secs,
             foreign_busy: c.foreign_busy,
-            cpu_avg: c.load.cpu_avg,
+            cores_usable: capacity.cores_usable,
+            cores_owner: capacity.cores_owner,
+            cpu_busy: c.load.cpu_avg / 100.0 * c.cores as f32,
             ram_free_gb: c.load.ram_free_gb,
             ram_total_gb: c.load.ram_total_gb,
             points: c.load.history.iter().copied().collect(),
+            ribbon: c.ribbon.iter().cloned().collect(),
+            guard_log: c.guard_log.iter().cloned().collect(),
+            cache: c.cache_stats,
+            lanes,
             config: c.config.clone(),
-            bound_port: c.bound_port,
             gate_asking,
-        }
-    }
-}
-
-/// The progress of one running job, the same for the card and the timeline block.
-pub(crate) struct Bar {
-    /// None: neither a suite count nor a history average exists, so only the elapsed time can be shown.
-    pub frac: Option<f32>,
-    /// Short text: "76/118", "about 40s left" or "running".
-    pub short: String,
-    /// Longer text for the card.
-    pub detail: String,
-}
-
-/// Item 1: jest uses done/expected suites; without a suite count, and for every other kind, elapsed time against the
-/// history average of the same label or kind (held at 99% while the job still runs, since the average is a guess).
-pub(crate) fn job_bar(r: &RunRow, p: Option<&JobProgress>) -> Bar {
-    let suites = p.and_then(|p| p.expected.filter(|e| *e > 0).map(|e| (p.done, e)));
-    if let Some((done, e)) = suites {
-        return Bar {
-            frac: Some((done as f32 / e as f32).min(1.0)),
-            short: format!("{done}/{e}"),
-            detail: format!("{done} / {e} suites"),
-        };
-    }
-    let done_text = p
-        .map(|p| format!("{} suites done, ", p.done))
-        .unwrap_or_default();
-    match r.expected_secs.filter(|e| *e > 0.0) {
-        Some(avg) => {
-            let frac = (r.elapsed / avg).min(0.99) as f32;
-            let (short, how) = if r.elapsed < avg {
-                let left = format!("about {} left", fmt_dur(avg - r.elapsed));
-                (left.clone(), left)
-            } else {
-                (
-                    "almost done".to_string(),
-                    format!("longer than the usual {}", fmt_dur(avg)),
-                )
-            };
-            Bar {
-                frac: Some(frac),
-                short,
-                detail: format!("{done_text}{how}"),
-            }
-        }
-        None => Bar {
-            frac: None,
-            short: "running".into(),
-            detail: format!("{done_text}running {}", fmt_dur(r.elapsed)),
-        },
-    }
-}
-
-/// A short-lived copy of the newest history rows, for the timeline and the Agents page.
-#[derive(Default)]
-struct Recent {
-    rows: Vec<JobRow>,
-    at: Option<Instant>,
-}
-
-impl Recent {
-    const EVERY: Duration = Duration::from_secs(4);
-
-    fn refresh(&mut self, history: &History) {
-        if self.at.is_none_or(|t| t.elapsed() >= Self::EVERY) {
-            self.rows = history.recent("", 1000);
-            self.at = Some(Instant::now());
         }
     }
 }
 
 pub struct TestdeckApp {
     hub: Arc<Hub>,
-    /// A page change the page itself asked for (Agents opens History), for the host to follow.
+    /// A page change the page itself asked for (the Overview opens DB lanes), for the host to follow.
     go_to: Option<usize>,
-    kill_pending: Option<Ticket>,
-    recent: Recent,
+    overview: overview::State,
     settings: settings::State,
-    hist_view: history_view::State,
     orphans: orphans::State,
     disk: disk::State,
     lanes: lanes::State,
-    agents: agents::State,
     ai: ai::State,
 }
 
@@ -237,14 +188,11 @@ impl TestdeckApp {
         Self {
             hub: Arc::new(Hub { shared, history }),
             go_to: None,
-            kill_pending: None,
-            recent: Recent::default(),
+            overview: overview::State::default(),
             settings: settings::State::default(),
-            hist_view: history_view::State::default(),
             orphans: orphans::State::default(),
             disk: disk::State::default(),
             lanes: lanes::State::default(),
-            agents: agents::State::default(),
             ai: ai::State::default(),
         }
     }
@@ -254,174 +202,69 @@ impl TestdeckApp {
         self.go_to.take()
     }
 
-    /// The header strip, the banners and page `page` (an index into `crate::PAGES`).
+    /// Page `page` (an index into `crate::PAGES`), under the broker's error when there is one.
     pub fn show(&mut self, ui: &mut egui::Ui, page: usize, broker_error: Option<&str>) {
-        ui.ctx().request_repaint_after(Duration::from_secs(1));
         let hub = Arc::clone(&self.hub);
-        let mut snap = hub.snapshot();
-        let progress = std::mem::take(&mut snap.progress);
-        self.recent.refresh(&hub.history);
-        self.agents.refresh(&self.recent.rows, snap.now_unix);
+        let shared = &hub.shared;
+        *shared.ui_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ui.ctx().clone());
+        let live = page == OVERVIEW_PAGE || page == LANES_PAGE;
+        if live {
+            shared.lanes.viewed(shared.now());
+        }
+        // A click changes state this frame's copy does not have yet (Ignore, Stop): draw once more.
+        if ui.input(|i| i.pointer.any_released()) {
+            ui.ctx().request_repaint();
+        }
+        let snap = hub.snapshot();
+        let starting = |l: &crate::lanes::Lane| l.status == crate::lanes::Status::Starting;
+        if !snap.running.is_empty()
+            || !snap.queue.is_empty()
+            || (live && snap.lanes.lanes.iter().any(starting))
+        {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        } else if live {
+            ui.ctx().request_repaint_after(IDLE_REPAINT);
+        }
 
-        self.header(ui, &snap);
         if let Some(e) = broker_error {
             ui.label(RichText::new(e).color(theme::RED));
         }
-        if snap.paused || snap.user_mode || snap.foreign_busy > 0 {
-            self.banner(ui, &snap);
-        }
-        if let Some((t, who)) = &snap.gate_asking {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "The gate from {who} can start now, but you are using the PC."
-                    ))
-                    .color(AMBER),
-                );
-                if theme::small_button(ui, "Allow")
-                    .on_hover_text("Start the gate now")
-                    .clicked()
-                {
-                    hub.shared.allow_gate(*t);
-                }
-                if theme::small_button(ui, "Later")
-                    .on_hover_text("Hold the gate for 30 minutes")
-                    .clicked()
-                {
-                    hub.shared.snooze_gate(*t);
-                }
-            });
-        }
-        ui.separator();
         match page {
-            0 => self.overview(ui, &snap, &progress),
-            1 => history_view::show(ui, &mut self.hist_view, &hub.history),
-            2 => {
-                if let Some(who) = agents::show(ui, &mut self.agents, &snap, &progress) {
-                    self.hist_view.set_filter(who);
-                    self.go_to = Some(HISTORY_PAGE);
+            OVERVIEW_PAGE => {
+                if overview::show(ui, &mut self.overview, &snap, shared) {
+                    self.go_to = Some(LANES_PAGE);
+                    ui.ctx().request_repaint();
                 }
             }
-            3 => lanes::show(ui, &mut self.lanes, &hub.shared),
-            4 => orphans::show(ui, &mut self.orphans, &hub.shared),
-            5 => disk::show(
-                ui,
-                &mut self.disk,
-                &hub.shared,
-                &hub.history,
-                snap.config.disk_limit_gb,
-            ),
-            6 => ai::show(ui, &mut self.ai, &hub.shared),
-            _ => settings::show(ui, &mut self.settings, &snap.config, &hub.shared),
+            LANES_PAGE => lanes::show(ui, &mut self.lanes, &snap, shared),
+            CLEANUP_PAGE => {
+                // shortcut: the two former pages stacked, each with its own scroll; phase 4b redesigns Cleanup.
+                stacked(ui, 0.4, |ui| orphans::show(ui, &mut self.orphans, shared));
+                disk::show(
+                    ui,
+                    &mut self.disk,
+                    shared,
+                    &hub.history,
+                    snap.config.disk_limit_gb,
+                );
+            }
+            _ => {
+                // shortcut: as Cleanup, until phase 4b.
+                stacked(ui, 0.4, |ui| ai::show(ui, &mut self.ai, shared));
+                settings::show(ui, &mut self.settings, &snap.config, shared);
+            }
         }
     }
+}
 
-    fn header(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        ui.horizontal(|ui| {
-            ui.label(theme::mono(format!("{} running \u{B7} {} queued \u{B7} {} cores free", snap.running.len(), snap.queue.len(), snap.free_cores)).color(TEXT2));
-            let port = snap.bound_port.unwrap_or(snap.config.port);
-            ui.label(RichText::new(format!("127.0.0.1:{port}")).small().color(TEXT3)).on_hover_text("The broker agents ask for a turn");
-            if snap.config.night_window_enabled {
-                ui.label(RichText::new(format!("Gate window {}\u{2013}{}", snap.config.night_start, snap.config.night_end)).small().color(TEXT3));
-            }
-            ui.add_space(12.0);
-            load_slider(ui, &self.hub.shared, &snap.config);
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let shared = &self.hub.shared;
-                let label = if snap.paused { "Resume queue" } else { "Pause queue" };
-                if theme::small_button(ui, label).on_hover_text("A paused queue grants nothing; running jobs continue").clicked() {
-                    shared.set_paused(!snap.paused);
-                }
-                let hint = "Keeps more cores free and runs jobs at low priority so the PC stays responsive. \
-                            Also switches on by itself when you use the keyboard or mouse (see Settings).";
-                let mut on = snap.user_manual;
-                if toolboks_shared::ui::toggle_switch(ui, &mut on).on_hover_text(hint).changed() {
-                    shared.set_user_mode(on);
-                }
-                let label = if snap.user_mode && !snap.user_manual { "I am using the PC (auto)" } else { "I am using the PC" };
-                ui.label(label).on_hover_text(hint);
-            });
-        });
-    }
-
-    /// One strip for the states that change what the queue does: paused, user mode, jobs of old scripts.
-    fn banner(&self, ui: &mut egui::Ui, snap: &Snapshot) {
-        ui.horizontal_wrapped(|ui| {
-            if snap.paused {
-                ui.label(
-                    RichText::new("Queue paused: nothing is granted until you resume.")
-                        .color(AMBER),
-                );
-            }
-            if snap.user_mode {
-                let how = if snap.user_manual {
-                    "on".to_string()
-                } else {
-                    snap.idle_secs.map_or("auto".to_string(), |s| {
-                        format!("auto, last input {} ago", fmt_dur(s as f64))
-                    })
-                };
-                ui.label(
-                    RichText::new(format!(
-                        "User mode {how}: {} cores kept free, low priority.",
-                        snap.config
-                            .cores_reserved
-                            .max(snap.config.cores_reserved_user)
-                    ))
-                    .color(AMBER),
-                );
-            }
-            if snap.foreign_busy > 0 {
-                ui.label(
-                    RichText::new(if snap.foreign_busy >= crate::mirror::FOREIGN_EXCL_WEIGHT {
-                        "An old script holds the whole PC".to_string()
-                    } else {
-                        format!("{} job(s) of old scripts run", snap.foreign_busy)
-                    })
-                    .color(TEXT2),
-                );
-            }
-        });
-    }
-
-    fn overview(
-        &mut self,
-        ui: &mut egui::Ui,
-        snap: &Snapshot,
-        progress: &HashMap<Ticket, JobProgress>,
-    ) {
-        // Fixed to the panel (minus the scroll bar) so a wide row can never widen the whole page.
-        let avail = ui.available_width() - 14.0;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.set_width(avail);
-                ui.spacing_mut().item_spacing.y = 18.0;
-                timeline::show(ui, snap, progress, &self.recent.rows);
-                running::show(ui, snap, progress, &mut self.kill_pending, &self.hub.shared);
-                let w = ui.available_width();
-                let (left, right) = ((w - 14.0) * 0.58, (w - 14.0) * 0.42);
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(left, 10.0),
-                        egui::Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(left);
-                            queue::show(ui, snap, &self.hub.shared);
-                        },
-                    );
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(right, 10.0),
-                        egui::Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(right);
-                            graphs::show(ui, snap);
-                        },
-                    );
-                });
-            });
-    }
+/// The upper part of a page that holds two former pages: `share` of the height, then a line.
+fn stacked(ui: &mut egui::Ui, share: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let size = egui::vec2(ui.available_width(), ui.available_height() * share);
+    ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+        ui.set_min_size(size);
+        ui.push_id("upper", add);
+    });
+    ui.separator();
 }
 
 /// Applies the Toolboks look (fonts, text sizes, spacing, colours) the first time the add-on draws. The add-on runs in
@@ -452,12 +295,17 @@ pub(crate) fn fmt_dur(secs: f64) -> String {
     }
 }
 
-pub(crate) fn ok_color(_ui: &egui::Ui) -> egui::Color32 {
-    theme::ok_color()
+/// A running clock as the pages show it: "0:05", "12:00", "1:12:40".
+pub(crate) fn clock(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    match s / 3600 {
+        0 => format!("{}:{:02}", s / 60, s % 60),
+        h => format!("{h}:{:02}:{:02}", s % 3600 / 60, s % 60),
+    }
 }
 
-pub(crate) fn kind_chip_text(ui: &mut egui::Ui, kind: &str) {
-    theme::kind_tag(ui, kind);
+pub(crate) fn ok_color(_ui: &egui::Ui) -> egui::Color32 {
+    theme::ok_color()
 }
 
 /// The command without its gate script prefix: `bash /c/Users/x/.claude/gate/jt.sh --rdb a.test.ts` shows as
@@ -486,7 +334,7 @@ pub(crate) fn command_label(ui: &mut egui::Ui, text: &str, max_w: f32) {
                 RichText::new(strip_gate_script(text))
                     .monospace()
                     .size(11.0)
-                    .color(TEXT3),
+                    .color(theme::TEXT2),
             )
             .truncate(),
         )
@@ -494,59 +342,311 @@ pub(crate) fn command_label(ui: &mut egui::Ui, text: &str, max_w: f32) {
     });
 }
 
-/// The last three path components, for narrow cells.
-pub(crate) fn short_path(p: &str) -> String {
-    let parts: Vec<&str> = p.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
-    if parts.len() <= 3 {
-        parts.join("/")
-    } else {
-        format!(".../{}", parts[parts.len() - 3..].join("/"))
-    }
-}
-
-/// The test load slider in the header: Light to Heavy, applied and saved at once. Custom when the limits were set by
-/// hand; the knob then sits on the preset with the nearest number of cores kept free.
-fn load_slider(ui: &mut egui::Ui, shared: &crate::state::Shared, cfg: &Config) {
-    use crate::config::{threads, LOAD_LEVELS};
-    let t = threads();
-    let preset = |l: u8| {
-        let mut c = cfg.clone();
-        c.set_load(l, t);
-        c
-    };
-    let mut v = cfg.load_level.unwrap_or_else(|| {
-        (0..LOAD_LEVELS.len() as u8)
-            .min_by_key(|&l| preset(l).cores_reserved.abs_diff(cfg.cores_reserved))
-            .unwrap_or(2)
-    });
-    let p = preset(v);
-    let tip = format!(
-        "{}: {} of {t} cores kept for you, new jobs wait from {:.0} % CPU, {:.0} GB RAM kept free, at most {} workers per jest run",
-        LOAD_LEVELS[v as usize],
-        p.cores_reserved,
-        p.cpu_threshold,
-        p.ram_free_min_gb,
-        p.max_workers_per_job,
-    );
-    ui.label(egui::RichText::new("Test load").color(TEXT2));
-    ui.spacing_mut().slider_width = 90.0;
-    let r = ui
-        .add(egui::Slider::new(&mut v, 0..=LOAD_LEVELS.len() as u8 - 1).show_value(false))
-        .on_hover_text(&tip);
-    let name = if cfg.load_level.is_some() {
-        LOAD_LEVELS[v as usize]
-    } else {
-        "Custom"
-    };
-    ui.label(theme::mono(name)).on_hover_text(&tip);
-    if r.changed() {
-        let _ = shared.set_config(preset(v));
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::strip_gate_script;
+    use super::{clock, strip_gate_script, TestdeckApp, CLEANUP_PAGE, LANES_PAGE, OVERVIEW_PAGE};
+    use crate::lanes::{Lane, Status};
+    use crate::scheduler::{Kind, Queued, Request, Running};
+    use crate::state::{AppState, Deps, Done, JobLoad, Leftover, Outcome, Shared};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn request(kind: Kind, requester: &str, command: &str) -> Request {
+        serde_json::from_value(serde_json::json!({
+            "kind": kind, "cwd": "", "command": command, "requester": requester, "priority": 0
+        }))
+        .unwrap()
+    }
+
+    /// An app on an empty broker with no history file.
+    fn app() -> (TestdeckApp, Shared) {
+        let config = crate::config::Config {
+            mirror_dir: std::env::temp_dir()
+                .join(format!("td-ui-test-{}", std::process::id()))
+                .to_string_lossy()
+                .into_owned(),
+            ..Default::default()
+        };
+        let shared = AppState::new(config, None, Deps::fake());
+        let history = crate::history::History::open(std::path::Path::new(":memory:")).unwrap();
+        (TestdeckApp::new(shared.clone(), Arc::new(history)), shared)
+    }
+
+    fn lane(name: &'static str, status: Status) -> Lane {
+        Lane {
+            name,
+            mysql_port: 3308,
+            redis_port: 6380,
+            status,
+            holder: None,
+            mysqld: Some(crate::lanes::Server {
+                pid: 1,
+                cores: Some(0.4),
+                ram_mb: 780.0,
+                up_secs: 4360,
+            }),
+            cpu_history: vec![0.1, 0.4],
+            used_unix: None,
+            stops_in_secs: Some(660),
+            starting_secs: None,
+            started_for: None,
+            usual_start_secs: None,
+            failure: None,
+            log: None,
+            can_start: false,
+            stop_refused: Some("A job holds this lane"),
+        }
+    }
+
+    /// One running job with its sample, one waiting job, a leftover, a finished job and one lane with an event.
+    fn busy(shared: &Shared) {
+        shared.lanes.set_snapshot(crate::lanes::Snapshot {
+            lanes: vec![lane("A", Status::Idle)],
+            events: vec![crate::lanes::Event {
+                time: "15:21".into(),
+                lane: Some('A'),
+                text: "lane A started".into(),
+            }],
+            ..Default::default()
+        });
+        let mut c = shared.lock();
+        c.sched.running.push(Running {
+            ticket: 873,
+            req: request(Kind::Jest, "wB471", "jt.sh meta/"),
+            workers: 8,
+            granted_at: 0.0,
+            last_heartbeat: 0.0,
+            below_normal: false,
+            stalled: false,
+            cpu_mask: 0,
+            used_cores: None,
+            ram_gb: 0.0,
+            phase: None,
+            lane: None,
+        });
+        c.load.per_ticket.insert(
+            873,
+            JobLoad {
+                cpu: 6.2,
+                ram_mb: 3174.0,
+                ..Default::default()
+            },
+        );
+        c.sched.queue.push(Queued {
+            ticket: 882,
+            req: request(Kind::Build, "wB470", "npx next build"),
+            seq: 1,
+            enqueued_at: 0.0,
+            last_poll: 0.0,
+            why: "Needs 3.0 GB free above the reserve; 2.8 GB is free.".into(),
+        });
+        c.ended.push(Leftover {
+            ticket: 849,
+            requester: "wB466".into(),
+            command: "jt.sh a".into(),
+            win_pid: None,
+            ended_at: 0.0,
+            reason: crate::scheduler::EndReason::Released,
+            listed: true,
+            processes: 3,
+            ram_mb: 1434.0,
+            client_alive: false,
+        });
+        c.push_done(Done {
+            start: 0.0,
+            end: 0.0,
+            requester: "wB466".into(),
+            label: "real-db/x".into(),
+            outcome: Outcome::Failed,
+        });
+        c.cache_stats.hits = 14;
+        c.cache_stats.joined = 6;
+        c.cache_stats.misses = 20;
+    }
+
+    /// Draws `page` headless until egui's own first-frame passes are over: every text drawn, and the delay of the
+    /// next frame the page asked for.
+    fn draw(
+        app: &mut TestdeckApp,
+        ctx: &egui::Context,
+        page: usize,
+        width: f32,
+    ) -> (String, Duration) {
+        fn texts(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push_str(t.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let mut last = None;
+        for frame in 0..8 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 2400.0),
+                )),
+                time: Some(f64::from(frame) * 10.0),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| app.show(ui, page, None));
+            // No renderer here: the font textures are dropped on purpose.
+            output.textures_delta.clear();
+            last = Some(output);
+        }
+        let output = last.unwrap();
+        let mut all = String::new();
+        for clipped in &output.shapes {
+            texts(&clipped.shape, &mut all);
+        }
+        let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        (all, delay)
+    }
+
+    #[track_caller]
+    fn has(drawn: &str, words: &[&str]) {
+        for w in words {
+            assert!(drawn.contains(w), "{w:?} is not drawn:\n{drawn}");
+        }
+    }
+
+    #[test]
+    fn the_four_pages_are_the_sidebar() {
+        assert_eq!(
+            crate::PAGES,
+            ["Overview", "DB lanes", "Cleanup", "Settings"]
+        );
+        let (mut app, _) = app();
+        let ctx = egui::Context::default();
+        has(
+            &draw(&mut app, &ctx, CLEANUP_PAGE, 1000.0).0,
+            &["Orphans", "Disk"],
+        );
+        has(
+            &draw(&mut app, &ctx, 3, 1000.0).0,
+            &["AI setup", "Scheduling"],
+        );
+    }
+
+    #[test]
+    fn the_overview_shows_cores_ram_wait_reasons_and_leftovers_wide_and_narrow() {
+        let (mut app, shared) = app();
+        busy(&shared);
+        let ctx = egui::Context::default();
+        for width in [1200.0, 420.0] {
+            let (drawn, _) = draw(&mut app, &ctx, OVERVIEW_PAGE, width);
+            has(
+                &drawn,
+                &[
+                    "Overview",
+                    "I am using the PC",
+                    "Pause queue",
+                    "1 finished in 30 min",
+                    "wB466 real-db/x failed",
+                    "Running",
+                    "wB471",
+                    "6.2",
+                    "cores",
+                    "3.1",
+                    "GB",
+                    "Waiting",
+                    "1, top starts first",
+                    "Needs 3.0 GB free above the reserve; 2.8 GB is free.",
+                    "Cancel",
+                    "Leftovers: wB466, ticket 849",
+                    "3 processes still run and hold 1.4 GB.",
+                    "Kill",
+                    "Ignore",
+                    "CPU",
+                    "Kept for you",
+                    "RAM",
+                    "Other programs",
+                    "DB lanes",
+                    "Open page",
+                    "Up, idle",
+                    "0.4",
+                    "14 runs from cache, 6 joined a twin, hit rate 50 %",
+                    "15:21 lane A started",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn a_job_without_a_sample_shows_no_figure() {
+        let (mut app, shared) = app();
+        busy(&shared);
+        shared.lock().load.per_ticket.clear();
+        let ctx = egui::Context::default();
+        let drawn = draw(&mut app, &ctx, OVERVIEW_PAGE, 1200.0).0;
+        has(&drawn, &["-\ncores"]);
+    }
+
+    #[test]
+    fn the_lanes_page_shows_each_lanes_figures_and_events() {
+        let (mut app, shared) = app();
+        busy(&shared);
+        let ctx = egui::Context::default();
+        for width in [1000.0, 420.0] {
+            has(
+                &draw(&mut app, &ctx, LANES_PAGE, width).0,
+                &[
+                    "1 up",
+                    "0 jobs waiting for a lane",
+                    "Start a lane early when a real-DB job is queued",
+                    "Lane A",
+                    "Up, idle",
+                    "mysql :3308",
+                    "In 11 min if no job takes it",
+                    "1:12:40",
+                    "0.4 cores",
+                    "780 MB",
+                    "mysqld CPU, last 30 min",
+                    "Stop",
+                    "A job holds this lane",
+                    "Recent lane events",
+                    "lane A started",
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_redraws_once_a_second_only_while_a_job_runs_or_waits() {
+        let (mut app, shared) = app();
+        let ctx = egui::Context::default();
+        assert_eq!(
+            draw(&mut app, &ctx, OVERVIEW_PAGE, 1000.0).1,
+            Duration::from_secs(5)
+        );
+        // A state change asks for a frame at once.
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        ctx.set_request_repaint_callback(move |info| {
+            if info.delay.is_zero() {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        shared.set_paused(true);
+        assert!(asked.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        busy(&shared);
+        let delay = draw(&mut app, &ctx, OVERVIEW_PAGE, 1000.0).1;
+        // egui takes the expected frame time off the delay.
+        assert!(
+            delay > Duration::from_millis(900) && delay <= Duration::from_secs(1),
+            "{delay:?}"
+        );
+    }
+
+    #[test]
+    fn the_clock_reads_as_the_pages_show_it() {
+        assert_eq!(clock(5.0), "0:05");
+        assert_eq!(clock(720.0), "12:00");
+        assert_eq!(clock(4360.0), "1:12:40");
+    }
 
     #[test]
     fn the_gate_script_prefix_is_cut_and_other_text_is_kept() {

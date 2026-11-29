@@ -4,6 +4,7 @@
 //! in memory only. Answers are plain text (the bash client has no `jq`): the first line is the status word.
 use crate::broker::LONG_POLL;
 use crate::state::Shared;
+use crate::state::{Done, Outcome};
 use axum::extract::State;
 use axum::Json;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -127,6 +128,27 @@ pub struct CacheBody {
     summary: Option<String>,
 }
 
+/// Counts a run the cache answered and puts it on the ribbon.
+fn answered(s: &Shared, joined: bool) {
+    let now = s.now();
+    {
+        let mut core = s.lock();
+        if joined {
+            core.cache_stats.joined += 1;
+        } else {
+            core.cache_stats.hits += 1;
+        }
+        core.push_done(Done {
+            start: now,
+            end: now,
+            requester: String::new(),
+            label: String::new(),
+            outcome: Outcome::Cached,
+        });
+    }
+    s.repaint();
+}
+
 /// `POST /cache/lookup {key, win_pid?}` -> `hit ...`, `running` (an identical run is in progress: join it with
 /// `/cache/wait`), `miss` (the caller now owns the key until `/cache/store`) or `off` (cache disabled).
 pub async fn lookup(State(s): State<Shared>, Json(b): Json<CacheBody>) -> String {
@@ -139,11 +161,14 @@ pub async fn lookup(State(s): State<Shared>, Json(b): Json<CacheBody>) -> String
     }
     let c = cache(&s);
     if let Some(h) = hit(c, &b.key, ttl) {
+        answered(&s, false);
         return h;
     }
     if claimed(&s, c, &b.key) {
         return "running".into();
     }
+    s.lock().cache_stats.misses += 1;
+    s.repaint();
     lock(&c.running).insert(
         b.key,
         Claim {
@@ -165,6 +190,7 @@ pub async fn wait(State(s): State<Shared>, Json(b): Json<CacheBody>) -> String {
         notified.as_mut().enable();
         let ttl = s.lock().config.cache_ttl_hours;
         if let Some(h) = hit(c, &b.key, ttl) {
+            answered(&s, true);
             return h;
         }
         if !claimed(&s, c, &b.key) {

@@ -619,6 +619,12 @@ impl Lanes {
         self.lock().snapshot.clone()
     }
 
+    /// A snapshot a page test draws.
+    #[cfg(test)]
+    pub(crate) fn set_snapshot(&self, snapshot: Snapshot) {
+        self.lock().snapshot = snapshot;
+    }
+
     /// A page is showing the lanes: keep polling.
     pub fn viewed(&self, now: Secs) {
         self.lock().viewed = Some(now);

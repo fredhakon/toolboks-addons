@@ -32,7 +32,7 @@ pub(crate) fn show(ui: &mut egui::Ui, st: &mut State, shared: &Shared) {
                 st.health = Some(h);
                 st.pending = None;
             }
-            Err(_) => ui.ctx().request_repaint_after(Duration::from_millis(200)),
+            Err(_) => ui.ctx().request_repaint_after(Duration::from_secs(1)),
         }
     }
     if st.health.is_none() && st.pending.is_none() {
@@ -76,7 +76,10 @@ pub(crate) fn show(ui: &mut egui::Ui, st: &mut State, shared: &Shared) {
                 refresh(st, shared);
             }
             if busy {
-                ui.spinner();
+                ui.weak("Working...");
+                // The scan runs on its own thread: look again in a second.
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
             }
         });
         // Inline, not a floating window: the add-on draws only inside its page.

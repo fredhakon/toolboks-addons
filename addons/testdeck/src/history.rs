@@ -85,42 +85,6 @@ fn reason_str(r: EndReason) -> &'static str {
     }
 }
 
-/// One ended job as the history table shows it.
-#[derive(Clone, Debug)]
-pub struct JobRow {
-    pub kind: String,
-    pub requester: String,
-    pub command: String,
-    pub ended_unix: f64,
-    pub duration_secs: f64,
-    pub exit_code: Option<i32>,
-    pub end_reason: String,
-    pub passed: Option<u32>,
-    pub failed: Option<u32>,
-    pub suites_total: Option<u32>,
-    pub failing_suites: Vec<String>,
-}
-
-/// Averages over the jobs that ran to the end (released), per command.
-#[derive(Clone, Debug)]
-pub struct CommandStat {
-    pub command: String,
-    pub kind: String,
-    pub runs: u32,
-    pub avg_secs: f64,
-    pub failed_runs: u32,
-    pub last_unix: f64,
-}
-
-/// A suite that failed at least once, with the average duration of the jobs it failed in.
-#[derive(Clone, Debug)]
-pub struct SuiteStat {
-    pub suite: String,
-    pub failures: u32,
-    pub avg_job_secs: f64,
-    pub last_unix: f64,
-}
-
 pub struct History {
     conn: Mutex<Connection>,
 }
@@ -194,83 +158,6 @@ impl History {
         tx.commit()
     }
 
-    /// Newest first; `filter` matches requester, command or kind (case-insensitive substring).
-    pub fn recent(&self, filter: &str, limit: u32) -> Vec<JobRow> {
-        let pat = format!("%{}%", filter.trim().replace(['%', '_'], ""));
-        let c = self.conn();
-        let run = || -> rusqlite::Result<Vec<JobRow>> {
-            let mut st = c.prepare_cached(
-                "SELECT kind, requester, command, ended_unix, duration_secs, exit_code, end_reason, passed, failed,
-                    suites_total, failing_suites
-                 FROM jobs WHERE requester LIKE ?1 OR command LIKE ?1 OR kind LIKE ?1
-                 ORDER BY id DESC LIMIT ?2",
-            )?;
-            let rows = st.query_map(params![pat, limit], |r| {
-                let suites: String = r.get(10)?;
-                Ok(JobRow {
-                    kind: r.get(0)?,
-                    requester: r.get(1)?,
-                    command: r.get(2)?,
-                    ended_unix: r.get(3)?,
-                    duration_secs: r.get(4)?,
-                    exit_code: r.get(5)?,
-                    end_reason: r.get(6)?,
-                    passed: r.get(7)?,
-                    failed: r.get(8)?,
-                    suites_total: r.get(9)?,
-                    failing_suites: serde_json::from_str(&suites).unwrap_or_default(),
-                })
-            })?;
-            rows.collect()
-        };
-        log_err("recent", run())
-    }
-
-    pub fn command_stats(&self) -> Vec<CommandStat> {
-        let c = self.conn();
-        let run = || -> rusqlite::Result<Vec<CommandStat>> {
-            let mut st = c.prepare_cached(
-                "SELECT command, kind, COUNT(*), AVG(duration_secs),
-                    SUM(CASE WHEN COALESCE(exit_code, 1) != 0 THEN 1 ELSE 0 END), MAX(ended_unix)
-                 FROM jobs WHERE end_reason = 'released' GROUP BY command, kind ORDER BY MAX(ended_unix) DESC",
-            )?;
-            let rows = st.query_map([], |r| {
-                Ok(CommandStat {
-                    command: r.get(0)?,
-                    kind: r.get(1)?,
-                    runs: r.get(2)?,
-                    avg_secs: r.get(3)?,
-                    failed_runs: r.get(4)?,
-                    last_unix: r.get(5)?,
-                })
-            })?;
-            rows.collect()
-        };
-        log_err("command_stats", run())
-    }
-
-    /// Per failing suite; there is no per-suite timing in a job record, so the duration is the job's.
-    pub fn suite_stats(&self) -> Vec<SuiteStat> {
-        let c = self.conn();
-        let run = || -> rusqlite::Result<Vec<SuiteStat>> {
-            let mut st = c.prepare_cached(
-                "SELECT s.suite, COUNT(*), AVG(j.duration_secs), MAX(j.ended_unix)
-                 FROM job_suites s JOIN jobs j ON j.id = s.job_id
-                 GROUP BY s.suite ORDER BY COUNT(*) DESC, MAX(j.ended_unix) DESC LIMIT 200",
-            )?;
-            let rows = st.query_map([], |r| {
-                Ok(SuiteStat {
-                    suite: r.get(0)?,
-                    failures: r.get(1)?,
-                    avg_job_secs: r.get(2)?,
-                    last_unix: r.get(3)?,
-                })
-            })?;
-            rows.collect()
-        };
-        log_err("suite_stats", run())
-    }
-
     /// Every distinct cwd with its latest requester, and every distinct command that names a `cacheDirectory`: where
     /// the Disk page looks for jest caches.
     pub fn job_paths(&self) -> Vec<crate::folders::JobPath> {
@@ -292,11 +179,11 @@ impl History {
         log_err("job_paths", run())
     }
 
-    /// Average duration of the released jobs by `stat_key`, per label and per kind; a thread in `lib.rs` copies it
-    /// into `Core::job_stats`.
-    pub fn job_averages(&self) -> HashMap<String, f64> {
+    /// (seconds, runs) of the released jobs by `stat_key`, per label and per kind; `lib.rs` reads it into
+    /// `Core::job_stats` at start.
+    pub fn job_averages(&self) -> HashMap<String, (f64, f64)> {
         let c = self.conn();
-        let run = || -> rusqlite::Result<HashMap<String, f64>> {
+        let run = || -> rusqlite::Result<HashMap<String, (f64, f64)>> {
             let mut st = c.prepare_cached(
                 "SELECT kind, command, label, rdb, suites_total, duration_secs FROM jobs
                  WHERE end_reason = 'released'",
@@ -318,7 +205,7 @@ impl History {
                     *sum = (sum.0 + secs, sum.1 + 1.0);
                 }
             }
-            Ok(sums.into_iter().map(|(k, (s, n))| (k, s / n)).collect())
+            Ok(sums)
         };
         log_err("job_averages", run())
     }
@@ -405,7 +292,11 @@ mod tests {
         h.record(&job("bash /a/jt.sh --rdb db/a.test.ts /tmp/1", 10.0, None));
         h.record(&job("bash /b/jt.sh --rdb db/a.test.ts /tmp/2", 30.0, None));
         h.record(&job("npx jest", 100.0, Some("all")));
-        let avg = h.job_averages();
+        let avg: HashMap<_, _> = h
+            .job_averages()
+            .into_iter()
+            .map(|(k, (secs, runs))| (k, secs / runs))
+            .collect();
         assert_eq!(avg[&stat_key(Kind::Jest, true, "db/a.test.ts")], 20.0);
         assert_eq!(avg[&stat_key(Kind::Jest, true, "")], 20.0);
         assert_eq!(avg[&stat_key(Kind::Jest, false, "all")], 100.0);

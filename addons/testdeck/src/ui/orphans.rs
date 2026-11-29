@@ -83,7 +83,10 @@ pub(crate) fn show(ui: &mut egui::Ui, st: &mut State, shared: &Shared) {
                 st.spawn(shared, None);
             }
             if busy {
-                ui.spinner();
+                ui.weak("Working...");
+                // The scan runs on its own thread: look again in a second.
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
             } else if let Some(t) = scanned_at {
                 ui.weak(format!(
                     "scanned {} ago",

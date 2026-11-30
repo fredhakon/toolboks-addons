@@ -915,9 +915,10 @@ impl AppState {
                 .iter()
                 .map(|r| (r.ticket, r.req.win_pid))
                 .collect();
-            // Ended jobs still holding processes (leftovers) are theirs too, not other programs.
+            // Ended jobs still holding processes (leftovers) are theirs too, not other programs. Not their client
+            // shell: it exits at release, so its pid may already belong to another program.
             let ended: Vec<(Ticket, Option<u32>)> =
-                c.ended.iter().map(|e| (e.ticket, e.win_pid)).collect();
+                c.ended.iter().map(|e| (e.ticket, None)).collect();
             (c.load.clone(), jobs, ended)
         };
         self.load_source

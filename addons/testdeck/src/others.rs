@@ -110,8 +110,9 @@ fn owner(p: &Proc, by_pid: &HashMap<u32, &Proc>, skip: &HashSet<u32>) -> Option<
             break;
         }
         match at.parent.and_then(|id| by_pid.get(&id)) {
-            // Windows keeps a dead parent's pid: one that started after its child is another process.
-            Some(next) if next.start <= at.start => at = next,
+            // Windows keeps a dead parent's pid: one that started after its child is another process. A start of 0
+            // is unknown (no handle), so that link is followed.
+            Some(next) if next.start == 0 || at.start == 0 || next.start <= at.start => at = next,
             Some(_) => break,
             None => break,
         }
@@ -453,6 +454,17 @@ mod tests {
         };
         let g = group(&[old, member], &[1].into(), 999);
         assert_eq!(names(&g), ["child"]);
+    }
+
+    #[test]
+    fn an_unknown_start_follows_the_parent_link() {
+        // Start 0: sysinfo had no handle to read it, so the child still counts under its parent.
+        let child = p(2, Some(1), "child.exe", "", 0.5, 1024.0);
+        let claude = Proc {
+            start: 200,
+            ..p(1, None, "claude.exe", "", 0.5, 1024.0)
+        };
+        assert_eq!(names(&group(&[child, claude], &none(), 999)), ["Claude"]);
     }
 
     #[test]

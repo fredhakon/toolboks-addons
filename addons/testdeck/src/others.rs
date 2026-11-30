@@ -5,7 +5,7 @@
 use crate::scheduler::Secs;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 /// The process list is read at most this often.
 pub const EVERY_SECS: Secs = 5.0;
@@ -65,6 +65,8 @@ pub struct Proc {
     pub cmd: String,
     pub cores: f32,
     pub ram_mb: f32,
+    /// Start time in unix seconds (0 = unknown). A parent that started after its child is a reused pid.
+    pub start: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -74,9 +76,14 @@ pub struct Group {
     pub ram_gb: f32,
 }
 
+/// The one image whose command line says which agent it runs; the sampler reads the command line of these only.
+fn is_node(name: &str) -> bool {
+    matches!(name.to_lowercase().as_str(), "node.exe" | "node")
+}
+
 fn agent_of(p: &Proc) -> Option<usize> {
     let name = p.name.to_lowercase();
-    let node = matches!(name.as_str(), "node.exe" | "node");
+    let node = is_node(&name);
     let cmd = if node {
         p.cmd.to_lowercase().replace('\\', "/")
     } else {
@@ -88,7 +95,7 @@ fn agent_of(p: &Proc) -> Option<usize> {
 }
 
 /// Where `p` counts: Some(Some(agent)) for an agent group, Some(None) for itself, None for no group at all (it or an
-/// ancestor is in `skip`).
+/// ancestor is in `skip`). The walk ends at a parent that started after its child (a reused pid).
 fn owner(p: &Proc, by_pid: &HashMap<u32, &Proc>, skip: &HashSet<u32>) -> Option<Option<usize>> {
     let mut seen = HashSet::new();
     let mut at = p;
@@ -103,7 +110,9 @@ fn owner(p: &Proc, by_pid: &HashMap<u32, &Proc>, skip: &HashSet<u32>) -> Option<
             break;
         }
         match at.parent.and_then(|id| by_pid.get(&id)) {
-            Some(next) => at = next,
+            // Windows keeps a dead parent's pid: one that started after its child is another process.
+            Some(next) if next.start <= at.start => at = next,
+            Some(_) => break,
             None => break,
         }
     }
@@ -179,22 +188,29 @@ impl ProcSampler {
     }
 
     /// The real process list. Cores come from sysinfo's `cpu_usage` between two reads (0 on the first), RAM is the
-    /// working set. The command line is kept for `node` only, the one image whose agent shows there.
+    /// working set. Only `node` processes get their command line read (a second, small refresh), the one image whose
+    /// agent shows there.
     pub fn system() -> Self {
         let mut sys = System::new();
         Self::new(move || {
-            let kind = ProcessRefreshKind::nothing()
-                .with_cpu()
-                .with_memory()
-                .with_cmd(UpdateKind::OnlyIfNotSet);
+            let kind = ProcessRefreshKind::nothing().with_cpu().with_memory();
             sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+            // The command line is read, and kept by sysinfo, for node processes only.
+            let node_pids: Vec<Pid> = sys
+                .processes()
+                .iter()
+                .filter(|(_, p)| is_node(&p.name().to_string_lossy()))
+                .map(|(&pid, _)| pid)
+                .collect();
+            let cmd_kind = ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet);
+            sys.refresh_processes_specifics(ProcessesToUpdate::Some(&node_pids), false, cmd_kind);
             sys.processes()
                 .iter()
                 // Pid 0 is the idle process: its "CPU" is the idle time.
                 .filter(|(pid, _)| pid.as_u32() != 0)
                 .map(|(pid, p)| {
                     let name = p.name().to_string_lossy().into_owned();
-                    let cmd = if name.to_lowercase().starts_with("node") {
+                    let cmd = if is_node(&name) {
                         let args: Vec<_> = p.cmd().iter().map(|a| a.to_string_lossy()).collect();
                         args.join(" ")
                     } else {
@@ -207,6 +223,7 @@ impl ProcSampler {
                         cmd,
                         cores: p.cpu_usage() / 100.0,
                         ram_mb: p.memory() as f32 / (1024.0 * 1024.0),
+                        start: p.start_time(),
                     }
                 })
                 .collect()
@@ -248,6 +265,7 @@ mod tests {
             cmd: cmd.into(),
             cores,
             ram_mb,
+            start: 0,
         }
     }
 
@@ -406,6 +424,38 @@ mod tests {
     }
 
     #[test]
+    fn a_parent_pid_reused_by_a_younger_claude_does_not_make_its_child_claude() {
+        let old = Proc {
+            start: 100,
+            ..p(2, Some(1), "child.exe", "", 0.5, 1024.0)
+        };
+        // Pid 1 was the child's launcher; it died and a newer claude.exe got the pid.
+        let reused = Proc {
+            start: 200,
+            ..p(1, None, "claude.exe", "", 0.5, 1024.0)
+        };
+        let g = group(&[old.clone(), reused.clone()], &none(), 999);
+        assert_eq!(names(&g), ["Claude", "child"]);
+        assert_eq!(get(&g, "Claude").cores, 0.5);
+        // A parent that started first still owns it.
+        let parent = Proc {
+            start: 50,
+            ..reused
+        };
+        assert_eq!(
+            names(&group(&[old.clone(), parent], &none(), 999)),
+            ["Claude"]
+        );
+        // A reused pid of a job member does not drop the child either.
+        let member = Proc {
+            start: 200,
+            ..p(1, None, "x.exe", "", 0.5, 1024.0)
+        };
+        let g = group(&[old, member], &[1].into(), 999);
+        assert_eq!(names(&g), ["child"]);
+    }
+
+    #[test]
     fn a_parent_cycle_or_a_self_parent_ends_and_counts_by_image_name() {
         let procs = [
             p(1, Some(2), "a.exe", "", 0.5, 1024.0),
@@ -452,6 +502,19 @@ mod tests {
         ];
         let json = serde_json::to_string(&group(&procs, &none(), 999)).unwrap();
         assert!(!json.contains(secret) && !json.contains("x.js"), "{json}");
+    }
+
+    #[test]
+    fn the_system_reader_lists_this_process_with_a_start_and_no_command_line_but_for_node() {
+        let mut s = ProcSampler::system();
+        let first = (s.read)();
+        let me = first.iter().find(|p| p.pid == std::process::id()).unwrap();
+        assert!(
+            me.ram_mb > 0.0 && me.start > 0 && me.cmd.is_empty(),
+            "{me:?}"
+        );
+        assert!(first.iter().all(|p| p.pid != 0));
+        assert!(first.iter().all(|p| is_node(&p.name) || p.cmd.is_empty()));
     }
 
     #[test]

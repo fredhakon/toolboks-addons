@@ -907,7 +907,7 @@ impl AppState {
     /// Once a second: sample load, idle and the jobs, reap stale tickets, admit, keep the job limits and leftovers.
     pub fn tick(&self) {
         let now = self.now();
-        let (mut load, jobs) = {
+        let (mut load, jobs, ended) = {
             let c = self.lock();
             let jobs: Vec<(Ticket, Option<u32>)> = c
                 .sched
@@ -915,7 +915,10 @@ impl AppState {
                 .iter()
                 .map(|r| (r.ticket, r.req.win_pid))
                 .collect();
-            (c.load.clone(), jobs)
+            // Ended jobs still holding processes (leftovers) are theirs too, not other programs.
+            let ended: Vec<(Ticket, Option<u32>)> =
+                c.ended.iter().map(|e| (e.ticket, e.win_pid)).collect();
+            (c.load.clone(), jobs, ended)
         };
         self.load_source
             .lock()
@@ -928,6 +931,7 @@ impl AppState {
             || {
                 let mut skip: HashSet<u32> = jobs
                     .iter()
+                    .chain(&ended)
                     .flat_map(|&(t, win_pid)| {
                         let mut pids = self.proc_ctl.members(t);
                         pids.extend(win_pid);
@@ -1995,6 +1999,7 @@ mod tests {
             cmd: cmd.into(),
             cores: 1.0,
             ram_mb: mb,
+            start: 0,
         }
     }
 
@@ -2088,6 +2093,27 @@ mod tests {
             lanes: vec![lane_with_mysqld(77)],
             ..Default::default()
         });
+        s.tick();
+        let others = s.status_json()["others"].clone();
+        assert_eq!(
+            others,
+            json!([{"name": "notepad", "cores": 1.0, "ram_gb": 1.0}])
+        );
+    }
+
+    #[test]
+    fn the_others_leave_out_the_processes_of_an_ended_job_that_still_run() {
+        let rec = Arc::new(Recorder::default());
+        let procs = vec![
+            proc(42, Some(41), "node.exe", "", 1024.0),
+            proc(43, Some(42), "node.exe", "", 1024.0),
+            proc(9, None, "notepad.exe", "", 1024.0),
+        ];
+        let (s, _) = state_with_procs(rec.clone(), procs);
+        let t = grant(&s, request(Some(41)));
+        rec.job(t, 0.0, &[42]);
+        assert!(s.release(t, Some(0)));
+        assert_eq!(s.lock().ended.len(), 1, "the job object is still held");
         s.tick();
         let others = s.status_json()["others"].clone();
         assert_eq!(

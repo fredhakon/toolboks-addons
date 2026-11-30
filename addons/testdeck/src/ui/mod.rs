@@ -726,6 +726,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A button column that is too narrow widens its card once per row, so a long queue pushed the machine rail out
+    /// of the window. Every text, the rail's included, stays inside the window at every width.
+    #[test]
+    fn a_long_queue_keeps_the_machine_rail_inside_the_window() {
+        let (mut app, shared) = app();
+        busy(&shared);
+        {
+            let mut c = shared.lock();
+            for ticket in 900..904 {
+                c.sched.queue.push(Queued {
+                    ticket,
+                    req: request(Kind::Jest, "wB470", "jt.sh --rdb real-db/cart"),
+                    seq: ticket,
+                    enqueued_at: 0.0,
+                    last_poll: 0.0,
+                    why: "Waits behind 1 job(s) ahead in the queue.".into(),
+                });
+            }
+        }
+        for width in (400..=1600).step_by(20) {
+            let (drawn, _) = draw(
+                &mut app,
+                &egui::Context::default(),
+                OVERVIEW_PAGE,
+                width as f32,
+            );
+            has(&drawn, &["of 30 cores", "Down"]);
+        }
+    }
+
     #[test]
     fn the_overview_shows_cores_ram_wait_reasons_and_leftovers_wide_and_narrow() {
         let (mut app, shared) = app();

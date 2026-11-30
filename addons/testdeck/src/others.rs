@@ -31,7 +31,7 @@ const AGENTS: &[Agent] = &[
     },
     Agent {
         name: "Codex",
-        images: &["codex.exe"],
+        images: &["codex.exe", "codex-windows-sandbox-service.exe"],
         node_cmd: &["@openai/codex"],
     },
     Agent {
@@ -43,6 +43,7 @@ const AGENTS: &[Agent] = &[
             "aider.exe",
             "copilot.exe",
             "t3 code.exe",
+            "t3 code (beta).exe",
             "t3code.exe",
         ],
         node_cmd: &[
@@ -312,7 +313,7 @@ mod tests {
     #[test]
     fn e3_other_agent_clis_and_hosts_count_as_other_agents_and_the_nearest_ancestor_wins() {
         let procs = [
-            p(10, None, "T3 Code.exe", "", 0.5, 1024.0),
+            p(10, None, "T3 Code (Beta).exe", "", 0.5, 1024.0),
             p(11, Some(10), "claude.exe", "", 1.0, 1024.0),
             p(12, Some(11), "node.exe", "node mcp.js", 0.5, 1024.0),
             p(13, Some(10), "codex.exe", "", 0.25, 1024.0),

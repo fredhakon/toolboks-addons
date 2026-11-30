@@ -11,6 +11,7 @@ use theme::{AMBER, LANES, OTHER, RED, TEXT, TEXT2};
 pub(crate) fn show(ui: &mut Ui, snap: &Snapshot) -> bool {
     cpu(ui, snap);
     ram(ui, snap);
+    others(ui, snap);
     let open = lanes(ui, snap);
     since_start(ui, snap);
     open
@@ -179,6 +180,50 @@ fn ram(ui: &mut Ui, snap: &Snapshot) {
             "Reserve kept free",
             format!("{:.1}", snap.config.ram_free_min_gb),
         );
+    });
+}
+
+/// Width of the cores and the GB column; a figure like `12.4` in Consolas fits with room to spare.
+const FIGURE: f32 = 42.0;
+
+/// A name on the left, then the cores and GB columns on the right.
+fn figures(ui: &mut Ui, name: impl FnOnce(&mut Ui), cores: RichText, gb: RichText) {
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            for text in [gb, cores] {
+                let size = vec2(FIGURE, ui.spacing().interact_size.y);
+                ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(text)
+                });
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), name);
+        });
+    });
+}
+
+/// Who the other programs are: the agents, then the largest programs by name, then the rest (`others.rs`).
+fn others(ui: &mut Ui, snap: &Snapshot) {
+    if snap.others.is_empty() {
+        return;
+    }
+    card(ui, |ui| {
+        let caption = |text: &str| RichText::new(text.to_string()).color(TEXT2);
+        figures(
+            ui,
+            |ui| theme::title(ui, "Other programs"),
+            caption("cores"),
+            caption("GB"),
+        );
+        for g in &snap.others {
+            figures(
+                ui,
+                |ui| {
+                    ui.add(egui::Label::new(RichText::new(&g.name).color(TEXT2)).truncate());
+                },
+                theme::mono(format!("{:.1}", g.cores)).color(TEXT),
+                theme::mono(format!("{:.1}", g.ram_gb)).color(TEXT),
+            );
+        }
     });
 }
 

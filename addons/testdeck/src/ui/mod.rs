@@ -83,6 +83,8 @@ pub(crate) struct Snapshot {
     pub cpu_busy: f32,
     pub ram_free_gb: f32,
     pub ram_total_gb: f32,
+    /// The other programs by group, agents first.
+    pub others: Vec<crate::others::Group>,
     pub points: Vec<LoadPoint>,
     pub ribbon: Vec<Done>,
     pub guard_log: Vec<(u32, String)>,
@@ -167,6 +169,7 @@ impl Hub {
             cpu_busy: c.load.cpu_avg / 100.0 * c.cores as f32,
             ram_free_gb: c.load.ram_free_gb,
             ram_total_gb: c.load.ram_total_gb,
+            others: c.load.others.clone(),
             points: c.load.history.iter().copied().collect(),
             ribbon: c.ribbon.iter().cloned().collect(),
             guard_log: c.guard_log.iter().cloned().collect(),
@@ -455,6 +458,23 @@ mod tests {
             last_poll: 0.0,
             why: "Needs 3.0 GB free above the reserve; 2.8 GB is free.".into(),
         });
+        c.load.others = vec![
+            crate::others::Group {
+                name: "Claude".into(),
+                cores: 1.5,
+                ram_gb: 2.5,
+            },
+            crate::others::Group {
+                name: "msedge".into(),
+                cores: 0.7,
+                ram_gb: 3.5,
+            },
+            crate::others::Group {
+                name: "Everything else".into(),
+                cores: 0.3,
+                ram_gb: 1.2,
+            },
+        ];
         c.ended.push(Leftover {
             ticket: 849,
             requester: "wB466".into(),
@@ -790,6 +810,15 @@ mod tests {
                     "Kept for you",
                     "RAM",
                     "Other programs",
+                    "Claude",
+                    "1.5",
+                    "2.5",
+                    "msedge",
+                    "0.7",
+                    "3.5",
+                    "Everything else",
+                    "0.3",
+                    "1.2",
                     "DB lanes",
                     "Open page",
                     "Up, idle",

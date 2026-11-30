@@ -137,6 +137,8 @@ pub struct Load {
     pub history: VecDeque<LoadPoint>,
     /// CPU and RAM per running ticket, from its job object.
     pub per_ticket: HashMap<Ticket, JobLoad>,
+    /// The programs outside every job and lane, by group (`others.rs`); read every 5 s.
+    pub others: Vec<crate::others::Group>,
 }
 
 pub const LOAD_HISTORY_SECS: Secs = RIBBON_SECS;
@@ -299,6 +301,7 @@ pub struct Deps {
     pub idle: Arc<dyn IdleSource>,
     pub load: Box<dyn LoadSource>,
     pub lanes: Arc<dyn lanes::Host>,
+    pub procs: crate::others::ProcSampler,
 }
 
 impl Deps {
@@ -313,6 +316,7 @@ impl Deps {
                 ram_free_gb: 16.0,
             }),
             lanes: Arc::new(lanes::NoLanes),
+            procs: crate::others::ProcSampler::fake(),
         }
     }
 }
@@ -594,6 +598,7 @@ pub struct AppState {
     pub sink: Arc<dyn JobSink>,
     pub idle: Arc<dyn IdleSource>,
     load_source: Mutex<Box<dyn LoadSource>>,
+    procs: Mutex<crate::others::ProcSampler>,
     /// Stall and RAM guard state (`guard.rs`).
     pub guard: Mutex<crate::guard::Guard>,
     pub lanes: Arc<lanes::Lanes>,
@@ -643,6 +648,7 @@ impl AppState {
             sink: deps.sink,
             idle: deps.idle,
             load_source: Mutex::new(source),
+            procs: Mutex::new(deps.procs),
             guard: Mutex::new(crate::guard::Guard::default()),
             lanes: lanes::Lanes::new(deps.lanes),
             mirror: Mutex::new(mirror),
@@ -915,6 +921,27 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .refresh(now, &mut load);
+        // Every 5 s: the programs outside the jobs, the lanes and Testdeck.
+        let others = self.procs.lock().unwrap_or_else(|e| e.into_inner()).sample(
+            now,
+            std::process::id(),
+            || {
+                let mut skip: HashSet<u32> = jobs
+                    .iter()
+                    .flat_map(|&(t, win_pid)| {
+                        let mut pids = self.proc_ctl.members(t);
+                        pids.extend(win_pid);
+                        pids
+                    })
+                    .collect();
+                let lanes = self.lanes.snapshot().lanes;
+                skip.extend(lanes.iter().filter_map(|l| Some(l.mysqld.as_ref()?.pid)));
+                skip
+            },
+        );
+        if let Some(groups) = others {
+            load.others = groups;
+        }
         let usage: Vec<(Ticket, Usage)> = jobs
             .iter()
             .filter_map(|&(t, _)| Some((t, self.proc_ctl.usage(t)?)))
@@ -1131,8 +1158,8 @@ impl AppState {
         self.toast_end(&job);
     }
 
-    /// `GET /status`: running jobs, queue with position and wait reason, paused, user mode, load, what is free
-    /// and a one-line summary.
+    /// `GET /status`: running jobs, queue with position and wait reason, paused, user mode, load, the other programs
+    /// by group, what is free and a one-line summary.
     pub fn status_json(&self) -> serde_json::Value {
         let now = self.now();
         let c = self.lock();
@@ -1181,6 +1208,8 @@ impl AppState {
             "line": line, "paused": c.sched.paused, "user_mode": user_mode, "foreign_busy": c.foreign_busy,
             "free_cores": capacity.free_cores, "capacity": capacity,
             "load": { "cpu_avg": c.load.cpu_avg, "ram_free_gb": c.load.ram_free_gb },
+            // Agents first, then the largest programs; names and figures only.
+            "others": c.load.others,
             "running": running, "queue": queue,
             "leftovers": c.leftovers().collect::<Vec<_>>(),
             "gate_asking": c.sched.gate_asking, "gates_held": c.env(now).gates_held,
@@ -1940,5 +1969,140 @@ mod tests {
             outcome: Outcome::Passed,
         });
         assert_eq!(s.lock().ribbon.len(), 1);
+    }
+
+    /// A broker whose process list is `procs`; the counter says how often the list was read.
+    fn state_with_procs(
+        ctl: Arc<dyn ProcCtl>,
+        procs: Vec<crate::others::Proc>,
+    ) -> (Shared, Arc<std::sync::atomic::AtomicUsize>) {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = reads.clone();
+        let mut deps = Deps::fake();
+        deps.proc_ctl = ctl;
+        deps.procs = crate::others::ProcSampler::new(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            procs.clone()
+        });
+        (state_from(deps), reads)
+    }
+
+    fn proc(pid: u32, parent: Option<u32>, name: &str, cmd: &str, mb: f32) -> crate::others::Proc {
+        crate::others::Proc {
+            pid,
+            parent,
+            name: name.into(),
+            cmd: cmd.into(),
+            cores: 1.0,
+            ram_mb: mb,
+        }
+    }
+
+    fn lane_with_mysqld(pid: u32) -> lanes::Lane {
+        lanes::Lane {
+            name: "A",
+            mysql_port: 3308,
+            redis_port: 6380,
+            status: lanes::Status::Idle,
+            holder: None,
+            mysqld: Some(lanes::Server {
+                pid,
+                cores: None,
+                ram_mb: 1.0,
+                up_secs: 1,
+            }),
+            cpu_history: Vec::new(),
+            used_unix: None,
+            stops_in_secs: None,
+            starting_secs: None,
+            started_for: None,
+            usual_start_secs: None,
+            failure: None,
+            log: None,
+            can_start: false,
+            stop_refused: None,
+        }
+    }
+
+    #[test]
+    fn e6_status_lists_the_other_programs_by_group_and_leaks_no_command_line() {
+        let secret = "sk-ant-SECRET123";
+        let procs = vec![
+            proc(
+                1,
+                None,
+                "claude.exe",
+                &format!("claude --key {secret}"),
+                2048.0,
+            ),
+            proc(
+                2,
+                Some(1),
+                "node.exe",
+                &format!("node x.js --token {secret}"),
+                1024.0,
+            ),
+            proc(
+                3,
+                None,
+                "notepad.exe",
+                r"notepad C:\secret-dir\a.txt",
+                512.0,
+            ),
+        ];
+        let (s, _) = state_with_procs(Arc::new(NoProcCtl), procs);
+        let before = s.status_json()["capacity"]["cores_other"].clone();
+        s.tick();
+        let status = s.status_json();
+        assert_eq!(
+            status["others"],
+            json!([
+                {"name": "Claude", "cores": 2.0, "ram_gb": 3.0},
+                {"name": "notepad", "cores": 1.0, "ram_gb": 0.5},
+            ])
+        );
+        let text = status.to_string();
+        assert!(
+            !text.contains(secret) && !text.contains("secret-dir"),
+            "{text}"
+        );
+        // Regression guard (E8): the old figure is not computed from the process list.
+        assert_eq!(status["capacity"]["cores_other"], before);
+    }
+
+    #[test]
+    fn the_others_leave_out_job_members_the_client_shell_lane_mysqld_and_testdeck() {
+        let rec = Arc::new(Recorder::default());
+        let procs = vec![
+            proc(42, Some(41), "node.exe", "", 1024.0),
+            proc(43, Some(42), "node.exe", "", 1024.0),
+            proc(41, None, "bash.exe", "", 1024.0),
+            proc(77, None, "mysqld.exe", "", 1024.0),
+            proc(std::process::id(), None, "testdeck.exe", "", 1024.0),
+            proc(9, None, "notepad.exe", "", 1024.0),
+        ];
+        let (s, _) = state_with_procs(rec.clone(), procs);
+        let t = grant(&s, request(Some(41)));
+        rec.job(t, 0.0, &[42]);
+        s.lanes.set_snapshot(lanes::Snapshot {
+            lanes: vec![lane_with_mysqld(77)],
+            ..Default::default()
+        });
+        s.tick();
+        let others = s.status_json()["others"].clone();
+        assert_eq!(
+            others,
+            json!([{"name": "notepad", "cores": 1.0, "ram_gb": 1.0}])
+        );
+    }
+
+    #[test]
+    fn e9_ticks_within_five_seconds_read_the_process_list_once() {
+        let (s, reads) =
+            state_with_procs(Arc::new(NoProcCtl), vec![proc(9, None, "a.exe", "", 1.0)]);
+        for _ in 0..5 {
+            s.tick();
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

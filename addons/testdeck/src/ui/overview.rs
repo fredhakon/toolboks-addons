@@ -242,7 +242,8 @@ fn job_row(
         return;
     }
     const WHO: f32 = 112.0;
-    const BUTTONS: f32 = 74.0;
+    // Fits Cancel, and Up and Down side by side; a column that is too narrow widens the whole card once per row.
+    const BUTTONS: f32 = 96.0;
     const SPACE: f32 = 10.0;
     let fixed: f32 = figures.iter().map(|f| f.0 + SPACE).sum();
     let work_width = width - WHO - BUTTONS - 2.0 * SPACE - fixed;
@@ -429,7 +430,8 @@ fn waiting(ui: &mut Ui, q: &QueueRow, shared: &Shared) {
             if theme::clicked(ui, &b, ("cancel", q.ticket)) {
                 shared.cancel(q.ticket);
             }
-            ui.horizontal(|ui| {
+            // Wrapped, so a wider font puts Down under Up instead of pushing the machine rail out of the window.
+            ui.horizontal_wrapped(|ui| {
                 for (text, up) in [("Up", true), ("Down", false)] {
                     let hover = format!(
                         "Moves job {} {} in the queue",

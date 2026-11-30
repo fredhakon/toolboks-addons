@@ -14,6 +14,7 @@ pub mod lanes;
 pub mod mirror;
 pub mod notify;
 pub mod orphans;
+pub mod others;
 pub mod progress;
 pub mod scheduler;
 pub mod scripts;
@@ -162,6 +163,7 @@ fn start() -> anyhow::Result<Core> {
         sink: history.clone(),
         idle: Arc::new(idle::WinIdle),
         load: Box::new(sysmon::SysMon::default()),
+        procs: others::ProcSampler::system(),
     };
     let shared = AppState::new(config, Some(path), deps);
     // The usual durations, read once; every job that ends is added in memory.

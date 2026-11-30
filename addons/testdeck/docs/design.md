@@ -38,6 +38,9 @@ what it is for) and controls; only the broker error is shared.
 - Overview: main column plus a 330 px machine rail from 840 px; under that the rail follows the main column.
 - Core squares: one per usable core in the colour of its user, then outlined squares for the cores kept for the owner;
   the legend names every user with its number.
+- Other programs card (rail, after RAM): muted header with `cores` and `GB` columns, then one line per group (name
+  left, Consolas figures right): Claude, Codex, Other agents when running, the 4 largest programs by image name, then
+  Everything else. Names and figures only, never a command line; the card is absent until the first read (every 5 s).
 - Ribbon: CPU load line of 30 minutes, one block per finished job (height and colour show the outcome, and the line
   under it names it), a mark where each running job started.
 - DB lanes: one card per lane, two beside each other from 700 px.
